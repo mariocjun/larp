@@ -1165,17 +1165,140 @@ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// refused and nothing held skips the lock.
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
-/// The title's streamed pool's use and budget, in bytes.
-fn title_use() -> (u64, u64) {
-    let t = title();
-    // SAFETY: the title's counters, eight bytes each in its image; read
-    // without its lock, for the log.
-    unsafe {
-        (
-            (t.used as *const u64).read_volatile(),
-            (t.budget as *const u64).read_volatile(),
-        )
+/// Periodic INFO telemetry for F16: tracks pool refusal rate, starvation,
+/// texture-detail drop, kept-mip eviction, and card-VRAM target pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PressureReport {
+    recovered: bool,
+    since: Option<std::time::Duration>,
+    samples: u64,
+    starved_samples: u64,
+    starved_now: bool,
+    used: u64,
+    peak: u64,
+    budget: u64,
+    from: u8,
+    refused: Refused,
+    refused_maps: u64,
+    card_delta: crate::cardmem::PressureTotals,
+}
+
+struct PressureTracker {
+    said: Option<std::time::Instant>,
+    prev_card: Option<crate::cardmem::PressureTotals>,
+    samples: u64,
+    starved_samples: u64,
+    refused: Refused,
+    refused_maps: u64,
+    was_pressured: bool,
+}
+
+impl PressureTracker {
+    const fn new() -> Self {
+        Self {
+            said: None,
+            prev_card: None,
+            samples: 0,
+            starved_samples: 0,
+            refused: Refused { budget: 0, budget_bytes: 0, room: 0, room_bytes: 0 },
+            refused_maps: 0,
+            was_pressured: false,
+        }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        refused: Refused,
+        refused_maps: u64,
+        used: u64,
+        peak: u64,
+        budget: u64,
+        starved_now: bool,
+        from: u8,
+        card_totals: crate::cardmem::PressureTotals,
+    ) -> Option<PressureReport> {
+        let base_card = *self.prev_card.get_or_insert(card_totals);
+        let card_delta = card_totals.delta_since(base_card);
+        let has_refusals = self.refused != Refused::default() || refused != Refused::default() || self.refused_maps > 0 || refused_maps > 0;
+        let active = has_refusals || self.starved_samples > 0 || starved_now || card_delta.any_pressure() || (budget > 0 && used >= budget);
+        if !active && !self.was_pressured {
+            (self.samples, self.starved_samples, self.refused, self.refused_maps) = (0, 0, Refused::default(), 0);
+            self.prev_card = Some(card_totals);
+            if self.said.is_some_and(|s| now.saturating_duration_since(s) >= REFUSALS_EVERY) {
+                self.said = None;
+            }
+            return None;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.starved_samples = self.starved_samples.saturating_add(u64::from(starved_now));
+        self.refused.budget = self.refused.budget.saturating_add(refused.budget);
+        self.refused.budget_bytes = self.refused.budget_bytes.saturating_add(refused.budget_bytes);
+        self.refused.room = self.refused.room.saturating_add(refused.room);
+        self.refused.room_bytes = self.refused.room_bytes.saturating_add(refused.room_bytes);
+        self.refused_maps = self.refused_maps.saturating_add(refused_maps);
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        if since.is_some_and(|d| d < REFUSALS_EVERY) {
+            return None;
+        }
+        let report = PressureReport {
+            recovered: !active && self.was_pressured,
+            since,
+            samples: self.samples,
+            starved_samples: self.starved_samples,
+            starved_now,
+            used,
+            peak,
+            budget,
+            from,
+            refused: std::mem::take(&mut self.refused),
+            refused_maps: std::mem::take(&mut self.refused_maps),
+            card_delta,
+        };
+        (self.said, self.samples, self.starved_samples, self.prev_card, self.was_pressured) =
+            (Some(now), 0, 0, Some(card_totals), active);
+        Some(report)
+    }
+}
+
+fn pressure_line(r: &PressureReport, texture_drop: u32, kept_mips: u64, card: Option<crate::cardmem::Figures>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let pct = if r.budget > 0 { r.used as f64 * 100.0 / r.budget as f64 } else { 0.0 };
+    let total_ref = r.refused.budget.saturating_add(r.refused.room);
+    let total_bytes = r.refused.budget_bytes.saturating_add(r.refused.room_bytes);
+    let rate = if total_ref == 0 && r.refused_maps == 0 {
+        "not refusing maps".to_owned()
+    } else if let Some(d) = r.since.filter(|d| !d.is_zero()) {
+        let secs = d.as_secs_f64();
+        format!(
+            "refusal rate {:.1}/s ({:.1} MB/s; {} budget, {} room, {} undone maps over {:.1} s)",
+            total_ref as f64 / secs, mb(total_bytes) / secs, r.refused.budget, r.refused.room, r.refused_maps, secs
+        )
+    } else {
+        format!("refusal rate n/a on first sample ({} budget, {} room, {} undone maps)", r.refused.budget, r.refused.room, r.refused_maps)
+    };
+    let card_summary = card.map_or_else(
+        || "card VRAM n/a".to_owned(),
+        |f| format!("card VRAM {} of {} MB (target {} MB, over target {} of {} looks)", f.used >> 20, f.budget >> 20, f.target() >> 20, r.card_delta.looks_over, r.card_delta.looks),
+    );
+    let tag = if r.recovered { " (recovered)" } else { "" };
+    format!(
+        "streamed memory pressure{tag}: pool used {:.1} MB (peak {:.1} MB) of {:.1} MB ({pct:.1}%, {}); \
+         starved in {} of {} samples (now {}); {rate}; texture detail drop {texture_drop}, kept mips {:.1} MB \
+         ({} dropped / {:.1} MB for target); {card_summary}",
+        mb(r.used), mb(r.peak), mb(r.budget), budget_from(r.from), r.starved_samples, r.samples,
+        u8::from(r.starved_now), mb(kept_mips), r.card_delta.kept_dropped, mb(r.card_delta.kept_dropped_bytes),
+    )
+}
+
+static PRESSURE: Mutex<PressureTracker> = Mutex::new(PressureTracker::new());
+
+/// The title's streamed pool use, budget, peak, and starved flag.
+fn title_stats() -> (u64, u64, u64, bool) {
+    let t = title();
+    // SAFETY: the title's counters in its image; read without its lock, for the log.
+    unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile(), (t.peak as *const u64).read_volatile(), (t.starved as *const u8).read_volatile() != 0) }
 }
 
 /// The allocator's frame line, in every build, beside the line of changes
@@ -1193,24 +1316,29 @@ pub(crate) fn line(frames: f64) {
         room: n[REFUSED_ROOM],
         room_bytes: n[REFUSED_ROOM_BYTES],
     };
+    let (used, budget, peak, starved_now) = title_stats();
+    let from = BUDGET_FROM.load(Relaxed);
+    let now = std::time::Instant::now();
     let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
         let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
-        let said = r.note(std::time::Instant::now(), refused);
+        let said = r.note(now, refused);
         REFUSALS_HELD.store(r.held(), Relaxed);
         said
     } else {
         None
     };
     if let Some((r, since)) = said {
-        let (used, budget) = title_use();
-        let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        tracing::info!("{}", refusals_line(r, since, used, budget, budget_from(from)));
+    }
+    if let Some(report) = PRESSURE.lock().unwrap_or_else(|e| e.into_inner()).note(
+        now, refused, n[REFUSED_MAPS], used, peak, budget, starved_now, from, crate::cardmem::pressure_totals(),
+    ) {
+        tracing::info!("{}", pressure_line(&report, crate::cardmem::texture_drop(), crate::mips::kept_bytes(), crate::cardmem::figures()));
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
-    let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     tracing::debug!(
@@ -1421,5 +1549,29 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn pressure_tracker_reports_refusal_rate_starvation_and_mip_thinning() {
+        const MIB: u64 = 1 << 20;
+        let mut tr = PressureTracker::new();
+        let t0 = Instant::now();
+        let mut tot = crate::cardmem::PressureTotals::default();
+        assert_eq!(tr.note(t0, Refused::default(), 0, 1400 * MIB, 1500 * MIB, 2200 * MIB, false, BUDGET_ASKED, tot), None);
+
+        (tot.kept_dropped, tot.kept_dropped_bytes, tot.looks, tot.looks_over) = (4, 24 * MIB, 60, 12);
+        let first = tr.note(t0 + Duration::from_secs(5), Refused::default(), 0, 1717 * MIB, 1717 * MIB, 1717 * MIB, true, BUDGET_AUTO, tot).unwrap();
+        let l1 = pressure_line(&first, 1, 128 * MIB, Some(crate::cardmem::Figures { budget: 4906 * MIB, system: 4906 * MIB, used: 4650 * MIB }));
+        assert!(l1.contains("starved in 1 of 1 samples (now 1)") && l1.contains("not refusing maps") && l1.contains("texture detail drop 1"));
+        assert!(l1.contains("4 dropped / 24.0 MB for target") && l1.contains("card VRAM 4650 of 4906 MB"));
+
+        assert_eq!(tr.note(t0 + Duration::from_secs(30), refused(1_000_000, 180_000 * MIB, 0, 0), 10, 2199 * MIB, 2200 * MIB, 2200 * MIB, true, BUDGET_ASKED, tot), None);
+        let at65 = tr.note(t0 + Duration::from_secs(65), refused(56_234_609, 10_134_568 * MIB, 0, 0), 110, 2200 * MIB, 2200 * MIB, 2200 * MIB, true, BUDGET_ASKED, tot).unwrap();
+        let l2 = pressure_line(&at65, 1, 0, None);
+        assert!(l2.contains("refusal rate 953910.2/s") && l2.contains("57234609 budget, 0 room, 120 undone maps over 60.0 s") && l2.contains("starved in 2 of 2 samples"));
+
+        let rec = tr.note(t0 + Duration::from_secs(125), Refused::default(), 0, 1600 * MIB, 2200 * MIB, 2200 * MIB, false, BUDGET_ASKED, tot).unwrap();
+        assert!(rec.recovered && pressure_line(&rec, 1, 0, None).contains("(recovered)"));
+        assert_eq!(tr.note(t0 + Duration::from_secs(130), Refused::default(), 0, 1600 * MIB, 2200 * MIB, 2200 * MIB, false, BUDGET_ASKED, tot), None);
     }
 }

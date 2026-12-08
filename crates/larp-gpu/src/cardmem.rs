@@ -303,10 +303,48 @@ pub(crate) const PLACED_SMALL_SAVED: usize = 8;
 const COUNTS: usize = 9;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Lifetime totals parallel to [`COUNT`] so INFO telemetry takes deltas without clearing [`COUNT`].
+static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PressureTotals {
+    pub(crate) looks: u64,
+    pub(crate) looks_over: u64,
+    pub(crate) kept_dropped: u64,
+    pub(crate) kept_dropped_bytes: u64,
+    pub(crate) past_target: u64,
+}
+
+impl PressureTotals {
+    pub(crate) fn delta_since(self, prev: Self) -> Self {
+        Self {
+            looks: self.looks.saturating_sub(prev.looks),
+            looks_over: self.looks_over.saturating_sub(prev.looks_over),
+            kept_dropped: self.kept_dropped.saturating_sub(prev.kept_dropped),
+            kept_dropped_bytes: self.kept_dropped_bytes.saturating_sub(prev.kept_dropped_bytes),
+            past_target: self.past_target.saturating_sub(prev.past_target),
+        }
+    }
+
+    pub(crate) fn any_pressure(self) -> bool {
+        self.looks_over > 0 || self.kept_dropped > 0 || self.past_target > 0
+    }
+}
+
+pub(crate) fn pressure_totals() -> PressureTotals {
+    PressureTotals {
+        looks: TOTAL[LOOKS].load(Relaxed),
+        looks_over: TOTAL[LOOKS_OVER].load(Relaxed),
+        kept_dropped: TOTAL[KEPT_DROPPED].load(Relaxed),
+        kept_dropped_bytes: TOTAL[KEPT_DROPPED_BYTES].load(Relaxed),
+        past_target: TOTAL[PAST_TARGET].load(Relaxed),
+    }
+}
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+    TOTAL[what].fetch_add(n, Relaxed);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -357,4 +395,25 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_totals_delta_tracks_drops_and_ignores_non_pressure_own_heap() {
+        let before = pressure_totals();
+        add(OWN_HEAP, 4);
+        assert!(!pressure_totals().delta_since(before).any_pressure());
+        let before_count = COUNT[KEPT_DROPPED].load(Relaxed);
+        add(LOOKS, 5);
+        add(LOOKS_OVER, 2);
+        add(KEPT_DROPPED, 3);
+        add(KEPT_DROPPED_BYTES, 12 << 20);
+        add(PAST_TARGET, 1);
+        let d = pressure_totals().delta_since(before);
+        assert!(d.looks >= 5 && d.looks_over >= 2 && d.kept_dropped >= 3 && d.kept_dropped_bytes >= (12 << 20) && d.past_target >= 1 && d.any_pressure());
+        assert!(COUNT[KEPT_DROPPED].load(Relaxed) >= before_count + 3);
+    }
 }
