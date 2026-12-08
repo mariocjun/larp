@@ -24,6 +24,44 @@ fn immediate(op: Operand) -> Option<u32> {
     }
 }
 
+fn eval_known(
+    bools: &crate::structure::Bools,
+    node: Bool,
+    known: &HashMap<Value, bool>,
+    memo: &mut HashMap<Bool, Option<bool>>,
+) -> Option<bool> {
+    if node == Bool::TRUE {
+        return Some(true);
+    }
+    if node == Bool::FALSE {
+        return Some(false);
+    }
+    if let Some(&r) = memo.get(&node) {
+        return r;
+    }
+    let Some((atom, lo, hi)) = bools.node(node) else {
+        return None;
+    };
+    let r = if let Atom::Lane(id) = atom
+        && let Some(&yes) = known.get(&id)
+    {
+        eval_known(bools, if yes { hi } else { lo }, known, memo)
+    } else {
+        match eval_known(bools, lo, known, memo) {
+            Some(c0) => {
+                if eval_known(bools, hi, known, memo) == Some(c0) {
+                    Some(c0)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    };
+    memo.insert(node, r);
+    r
+}
+
 pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize, usize)> {
     let mut constants = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -104,45 +142,78 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
             // Restrict the branch's decision diagram to known comparisons.
             // Unknown tests stop the proof. Keep the original join for the
             // other arm, which may still go either way.
-            let mut cond = when;
-            while let Some((Atom::Lane(id), lo, hi)) = st.bools.node(cond) {
-                let Some(inst) = block
-                    .insts
-                    .iter()
-                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))
-                else {
-                    break;
-                };
-                let Fields::Valu(v) = &inst.fields else { break };
+            let mut known = HashMap::new();
+            for inst in &block.insts {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                if !plain(v) {
+                    continue;
+                }
                 let [left, right] = v.src.as_slice() else {
-                    break;
+                    continue;
                 };
                 let operand = |op| match op {
                     Operand::Vector { reg, dwords: 1 } => value(inst.read(Reg::V(reg))?),
                     _ => immediate(op),
                 };
                 let (Some(x), Some(y)) = (operand(*left), operand(*right)) else {
-                    break;
+                    continue;
                 };
-                if !plain(v) {
-                    break;
-                }
                 let yes = match inst.name() {
                     "v_cmp_eq_u32" | "v_cmp_eq_i32" => x == y,
                     "v_cmp_ne_u32" | "v_cmp_ne_i32" => x != y,
-                    _ => break,
+                    _ => continue,
                 };
-                cond = if yes { hi } else { lo };
+                for &(_, id) in &inst.writes {
+                    known.insert(id, yes);
+                }
             }
-            if cond == Bool::TRUE || cond == Bool::FALSE {
+            let mut memo = HashMap::new();
+            if let Some(res) = eval_known(&st.bools, when, &known, &mut memo) {
                 edges.push((
                     pred,
                     join,
-                    if cond == Bool::TRUE { taken } else { not_taken },
+                    if res { taken } else { not_taken },
                 ));
                 break;
             }
         }
     }
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eval_known;
+    use crate::ir::Value;
+    use crate::structure::{Atom, Bools};
+    use std::collections::HashMap;
+
+    #[test]
+    fn eval_known_sees_lane_below_uniform_or_constant_in_reversed_order() {
+        let mut b = Bools::new_reversed();
+        let lane = Value(10);
+        let a_lane = b.atom(Atom::Lane(lane), 1);
+        // Uniform added after Lane sits closer to the BDD root under reversed order.
+        let a_unif = b.atom(Atom::Uniform(Value(20)), 0);
+        let a_const = b.atom(Atom::Constant(0xAA), 0);
+
+        let and_unif = b.and(a_unif, a_lane);
+        assert!(matches!(b.node(and_unif), Some((Atom::Uniform(_), _, _))));
+        let mut known = HashMap::from([(lane, false)]);
+        let mut memo = HashMap::new();
+        assert_eq!(eval_known(&b, and_unif, &known, &mut memo), Some(false));
+
+        known.insert(lane, true);
+        memo.clear();
+        assert_eq!(eval_known(&b, and_unif, &known, &mut memo), None);
+
+        let or_const = b.or(a_const, a_lane);
+        assert!(matches!(b.node(or_const), Some((Atom::Constant(_), _, _))));
+        memo.clear();
+        assert_eq!(eval_known(&b, or_const, &known, &mut memo), Some(true));
+
+        known.insert(lane, false);
+        memo.clear();
+        assert_eq!(eval_known(&b, or_const, &known, &mut memo), None);
+    }
 }

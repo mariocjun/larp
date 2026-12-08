@@ -102,8 +102,21 @@ pub struct Bools {
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
+    /// 1 + max `born` of any variable in each node's sub-DAG (0 for constants).
+    max_born1: Vec<u32>,
     ids: Map<Atom, u32>,
+    implies_memo: Vec<u64>,
+    implies_stored: usize,
+    given_memo: Vec<[u32; 3]>,
+    given_stored: usize,
+    node_stamp: Vec<u32>,
+    var_stamp: Vec<u32>,
+    stamp_gen: u32,
+    stack_buf: Vec<Bool>,
+    vars_buf: Vec<u32>,
+    forced_buf: Vec<(u32, bool)>,
     overflow: bool,
+    rev: bool,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -156,6 +169,7 @@ pub struct Meets {
 /// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
 const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
 const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+const _: () = assert!(2 * NODE_BITS + 2 <= 64);
 /// Slots in a fresh `unique` table; it doubles when more than half full.
 const UNIQUE_MIN: usize = 1 << 8;
 
@@ -191,6 +205,16 @@ fn memo_slot(f: Bool, g: Bool, h: Bool, len: usize) -> usize {
     ((x ^ x >> 29) as usize) & (len - 1)
 }
 
+const PAIR_MEMO_MAX: usize = 1 << 16;
+
+/// Direct-mapped cache slot for a `(a, b)` node pair in `implies_memo` and `given_memo`.
+#[inline]
+fn pair_slot(a: Bool, b: Bool, len: usize) -> usize {
+    let x = u64::from(a.0).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(b.0).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((x ^ x >> 29) as usize) & (len - 1)
+}
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -203,8 +227,45 @@ impl Bools {
             memo_stored: 0,
             atoms: Vec::new(),
             born: Vec::new(),
+            max_born1: vec![0, 0],
             ids: Map::default(),
+            implies_memo: vec![0; MEMO_MIN],
+            implies_stored: 0,
+            given_memo: vec![[u32::MAX; 3]; MEMO_MIN],
+            given_stored: 0,
+            node_stamp: Vec::new(),
+            var_stamp: Vec::new(),
+            stamp_gen: 0,
+            stack_buf: Vec::new(),
+            vars_buf: Vec::new(),
+            forced_buf: Vec::new(),
             overflow: false,
+            rev: false,
+        }
+    }
+
+    /// A table ordering later-born atoms closer to the root so nested masks share subtrees.
+    pub(crate) fn new_reversed() -> Self {
+        let mut b = Self::new();
+        b.rev = true;
+        b
+    }
+
+    #[inline]
+    fn rank(&self, v: u32) -> u32 {
+        if !self.rev || v == TERMINAL {
+            v
+        } else {
+            (TERMINAL - 1) - v
+        }
+    }
+
+    #[inline]
+    fn unrank(&self, r: u32) -> u32 {
+        if !self.rev {
+            r
+        } else {
+            (TERMINAL - 1) - r
         }
     }
 
@@ -217,7 +278,12 @@ impl Bools {
         self.memo_stored = 0;
         self.atoms.clear();
         self.born.clear();
+        self.max_born1.truncate(2);
         self.ids.clear();
+        self.implies_memo.fill(0);
+        self.implies_stored = 0;
+        self.given_memo.fill([u32::MAX; 3]);
+        self.given_stored = 0;
         self.overflow = false;
     }
 
@@ -240,8 +306,20 @@ impl Bools {
             memo_stored: 0,
             atoms: self.atoms.clone(),
             born: self.born.clone(),
+            max_born1: self.max_born1.clone(),
             ids: self.ids.clone(),
+            implies_memo: vec![0; MEMO_MIN],
+            implies_stored: 0,
+            given_memo: vec![[u32::MAX; 3]; MEMO_MIN],
+            given_stored: 0,
+            node_stamp: Vec::new(),
+            var_stamp: Vec::new(),
+            stamp_gen: 0,
+            stack_buf: Vec::new(),
+            vars_buf: Vec::new(),
+            forced_buf: Vec::new(),
             overflow: self.overflow,
+            rev: self.rev,
         }
     }
 
@@ -296,7 +374,7 @@ impl Bools {
         vars
     }
 
-    fn atom(&mut self, atom: Atom, born: usize) -> Bool {
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);
@@ -331,6 +409,11 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
+        let born1 = (self.born[v as usize] as u32)
+            .saturating_add(1)
+            .max(self.max_born1[lo.0 as usize])
+            .max(self.max_born1[hi.0 as usize]);
+        self.max_born1.push(born1);
         if 2 * (self.nodes.len() - 2) > self.unique.len() {
             self.remake_unique(2 * self.unique.len());
         } else {
@@ -377,8 +460,8 @@ impl Bools {
         if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
             return Bool(e[3]);
         }
-        let top = |b: Bool| self.nodes[b.0 as usize].0;
-        let v = top(f).min(top(g)).min(top(h));
+        let top = |b: Bool| self.rank(self.nodes[b.0 as usize].0);
+        let v = self.unrank(top(f).min(top(g)).min(top(h)));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
@@ -495,8 +578,8 @@ impl Bools {
             return false;
         }
         *budget -= 1;
-        let top = |code: u32| self.nodes[(code >> 1) as usize].0;
-        let v = work[at..].iter().map(|&c| top(c)).min().expect("not empty");
+        let top = |code: u32| self.rank(self.nodes[(code >> 1) as usize].0);
+        let v = self.unrank(work[at..].iter().map(|&c| top(c)).min().expect("not empty"));
         let mut found = false;
         for value in [false, true] {
             for i in at..end {
@@ -515,19 +598,59 @@ impl Bools {
         found
     }
 
+    /// Whether `a => b`, checked read-only without allocating BDD nodes.
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        let slot = pair_slot(a, b, self.implies_memo.len());
+        let tag = u64::from(a.0) | (u64::from(b.0) << NODE_BITS) | (1u64 << (2 * NODE_BITS + 1));
+        let entry = self.implies_memo[slot];
+        if (entry & !(1u64 << (2 * NODE_BITS))) == tag {
+            return ((entry >> (2 * NODE_BITS)) & 1) != 0;
+        }
+        let (av, alo, ahi) = self.nodes[a.0 as usize];
+        let (bv, blo, bhi) = self.nodes[b.0 as usize];
+        let ra = self.rank(av);
+        let rb = self.rank(bv);
+        let r = ra.min(rb);
+        let (a0, a1) = if ra == r { (alo, ahi) } else { (a, a) };
+        let (b0, b1) = if rb == r { (blo, bhi) } else { (b, b) };
+        let ans = self.implies(a0, b0) && self.implies(a1, b1);
+        self.implies_stored += 1;
+        if self.implies_stored * 8 > self.implies_memo.len()
+            && self.implies_memo.len() < PAIR_MEMO_MAX
+        {
+            let grown = (self.implies_memo.len() * 4).min(PAIR_MEMO_MAX);
+            let old = std::mem::replace(&mut self.implies_memo, vec![0; grown]);
+            let node_mask = (1u64 << NODE_BITS) - 1;
+            for e in old.into_iter().filter(|&e| e != 0) {
+                let oa = Bool((e & node_mask) as u32);
+                let ob = Bool(((e >> NODE_BITS) & node_mask) as u32);
+                let at = pair_slot(oa, ob, grown);
+                self.implies_memo[at] = e;
+            }
+            self.implies_stored = 0;
+        }
+        let slot = pair_slot(a, b, self.implies_memo.len());
+        self.implies_memo[slot] = tag | (u64::from(ans) << (2 * NODE_BITS));
+        ans
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
-    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<(Bool, usize), Bool>) -> Bool {
+        if (self.max_born1[b.0 as usize] as usize) <= from {
+            return b;
+        }
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
         }
-        if let Some(&r) = memo.get(&b) {
+        if let Some(&r) = memo.get(&(b, from)) {
             return r;
         }
         let lo = self.forget(lo, from, memo);
@@ -537,13 +660,13 @@ impl Bools {
         } else {
             self.mk(v, lo, hi)
         };
-        memo.insert(b, r);
+        memo.insert((b, from), r);
         r
     }
 
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
-        if bv == TERMINAL || bv > v {
+        if bv == TERMINAL || self.rank(bv) > self.rank(v) {
             return b;
         }
         if bv == v {
@@ -601,21 +724,207 @@ impl Bools {
         go(self, b, gone, &mut Map::default())
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        let mut memo: Map<Bool, Bool> = Map::default();
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                memo.clear();
-                b = self.restrict(b, v, true, &mut memo);
-            } else if self.implies(known, nx) {
-                memo.clear();
-                b = self.restrict(b, v, false, &mut memo);
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.node_stamp.fill(0);
+            self.var_stamp.fill(0);
+            self.stamp_gen = 1;
+        }
+        if self.node_stamp.len() < self.nodes.len() {
+            self.node_stamp.resize(self.nodes.len(), 0);
+        }
+        self.stamp_gen
+    }
+
+    /// Whether `known` (`!= FALSE, TRUE`) forces variable `v` to a constant value.
+    fn forced_dir(&mut self, known: Bool, v: u32) -> Option<bool> {
+        let rv = self.rank(v);
+        let (kv, klo, khi) = self.nodes[known.0 as usize];
+        let rk = self.rank(kv);
+        if rk > rv {
+            return None;
+        }
+        if kv == v {
+            return if klo == Bool::FALSE {
+                Some(true)
+            } else if khi == Bool::FALSE {
+                Some(false)
+            } else {
+                None
+            };
+        }
+        let stamp = self.next_stamp();
+        self.stack_buf.clear();
+        self.stack_buf.push(known);
+        let mut bits = 0u8;
+        while let Some(u) = self.stack_buf.pop() {
+            if u == Bool::FALSE {
+                continue;
+            }
+            if u == Bool::TRUE {
+                return None;
+            }
+            if self.node_stamp[u.0 as usize] == stamp {
+                continue;
+            }
+            self.node_stamp[u.0 as usize] = stamp;
+            let (uv, lo, hi) = self.nodes[u.0 as usize];
+            let ru = self.rank(uv);
+            if ru > rv {
+                return None;
+            }
+            if uv == v {
+                if lo != Bool::FALSE {
+                    bits |= 1;
+                }
+                if hi != Bool::FALSE {
+                    bits |= 2;
+                }
+                if bits == 3 {
+                    return None;
+                }
+            } else {
+                if lo != Bool::FALSE {
+                    self.stack_buf.push(lo);
+                }
+                if hi != Bool::FALSE {
+                    self.stack_buf.push(hi);
+                }
             }
         }
-        b
+        match bits {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn collect_vars_ge(&mut self, b: Bool, min_rank: u32) {
+        self.vars_buf.clear();
+        if self.var_stamp.len() < self.atoms.len() {
+            self.var_stamp.resize(self.atoms.len(), 0);
+        }
+        let stamp = self.next_stamp();
+        self.stack_buf.clear();
+        self.stack_buf.push(b);
+        while let Some(u) = self.stack_buf.pop() {
+            let (v, lo, hi) = self.nodes[u.0 as usize];
+            if v == TERMINAL || self.node_stamp[u.0 as usize] == stamp {
+                continue;
+            }
+            self.node_stamp[u.0 as usize] = stamp;
+            if self.rank(v) >= min_rank && self.var_stamp[v as usize] != stamp {
+                self.var_stamp[v as usize] = stamp;
+                self.vars_buf.push(v);
+            }
+            self.stack_buf.push(lo);
+            self.stack_buf.push(hi);
+        }
+    }
+
+    fn cache_given(&mut self, b: Bool, known: Bool, r: Bool) {
+        self.given_stored += 1;
+        if self.given_stored * 8 > self.given_memo.len()
+            && self.given_memo.len() < PAIR_MEMO_MAX
+        {
+            let grown = (self.given_memo.len() * 4).min(PAIR_MEMO_MAX);
+            let old = std::mem::replace(&mut self.given_memo, vec![[u32::MAX; 3]; grown]);
+            for e in old.into_iter().filter(|e| e[0] != u32::MAX) {
+                let at = pair_slot(Bool(e[0]), Bool(e[1]), grown);
+                self.given_memo[at] = e;
+            }
+            self.given_stored = 0;
+        }
+        let slot = pair_slot(b, known, self.given_memo.len());
+        self.given_memo[slot] = [b.0, known.0, r.0];
+    }
+
+    fn restrict_many(
+        &mut self,
+        b: Bool,
+        known: Bool,
+        mut idx: usize,
+        forced: &[(u32, bool)],
+    ) -> Bool {
+        let (bv, lo, hi) = self.nodes[b.0 as usize];
+        let rb = self.rank(bv);
+        while idx < forced.len() && self.rank(forced[idx].0) < rb {
+            idx += 1;
+        }
+        if bv == TERMINAL || idx == forced.len() {
+            return b;
+        }
+        let slot = pair_slot(b, known, self.given_memo.len());
+        let e = self.given_memo[slot];
+        if e[0] == b.0 && e[1] == known.0 {
+            return Bool(e[2]);
+        }
+        let r = if bv == forced[idx].0 {
+            let child = if forced[idx].1 { hi } else { lo };
+            self.restrict_many(child, known, idx + 1, forced)
+        } else {
+            let l = self.restrict_many(lo, known, idx, forced);
+            let h = self.restrict_many(hi, known, idx, forced);
+            self.mk(bv, l, h)
+        };
+        self.cache_given(b, known, r);
+        r
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        if known == Bool::FALSE {
+            let mut cur = b;
+            loop {
+                let (v, _, hi) = self.nodes[cur.0 as usize];
+                if v == TERMINAL {
+                    return cur;
+                }
+                cur = hi;
+            }
+        }
+        let slot = pair_slot(b, known, self.given_memo.len());
+        let e = self.given_memo[slot];
+        if e[0] == b.0 && e[1] == known.0 {
+            return Bool(e[2]);
+        }
+        let (bv, blo, bhi) = self.nodes[b.0 as usize];
+        let known_min_rank = self.rank(self.nodes[known.0 as usize].0);
+        // Fast path: single-literal BDD `b` (`lo, hi` are terminals).
+        if blo.0 <= 1 && bhi.0 <= 1 {
+            let res = if self.rank(bv) < known_min_rank {
+                b
+            } else if let Some(val) = self.forced_dir(known, bv) {
+                if val { bhi } else { blo }
+            } else {
+                b
+            };
+            self.cache_given(b, known, res);
+            return res;
+        }
+        self.collect_vars_ge(b, known_min_rank);
+        let mut forced = std::mem::take(&mut self.forced_buf);
+        forced.clear();
+        let n_vars = self.vars_buf.len();
+        for i in 0..n_vars {
+            let v = self.vars_buf[i];
+            if let Some(val) = self.forced_dir(known, v) {
+                forced.push((v, val));
+            }
+        }
+        let res = if forced.is_empty() {
+            self.cache_given(b, known, b);
+            b
+        } else {
+            forced.sort_unstable_by_key(|&(v, _)| self.rank(v));
+            self.restrict_many(b, known, 0, &forced)
+        };
+        self.forced_buf = forced;
+        res
     }
 }
 
@@ -798,8 +1107,28 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    // Reverse variable order first so later branch/EXEC conditions sit near the root and share
+    // subtrees across block merges; fall back to forward order if a huge dispatch join exceeds
+    // `MAX_NODES` under reverse order.
+    match structure_wide_mode(program, wide, true) {
+        Err(ShaderError::Isa {
+            reason: "lane conditions too large",
+            ..
+        }) => structure_wide_mode(program, wide, false),
+        other => other,
+    }
+}
+
+fn structure_wide_mode(
+    program: &Program,
+    wide: &HashSet<usize>,
+    rev: bool,
+) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
+    if !rev {
+        l.b = Bools::new();
+    }
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
@@ -946,7 +1275,7 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
-            b: Bools::new(),
+            b: Bools::new_reversed(),
             masks: Map::default(),
             other: Map::default(),
             seen: Vec::new(),
@@ -1044,6 +1373,9 @@ impl<'a> Lanes<'a> {
                 && last.name() == "s_cbranch_execz"
             {
                 self.left[b] = Some(self.branch(last));
+            }
+            if self.b.overflow {
+                break;
             }
         }
         execs
@@ -1834,6 +2166,9 @@ impl<'a> Lanes<'a> {
     /// What a lane knows on entering each block, to a fixpoint. A loop
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
+        if self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         let n = self.p.blocks.len();
         let mut cond = vec![Bool::FALSE; n];
         let mut changed_at = vec![0u32; n];
@@ -1844,7 +2179,6 @@ impl<'a> Lanes<'a> {
             changed_at[entry] = stamp;
         }
         let mut forget_cache: Map<(Bool, usize), Bool> = Map::default();
-        let mut forget_memo: Map<Bool, Bool> = Map::default();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for i in 1..self.order.len() {
@@ -1858,10 +2192,7 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = *forget_cache.entry((e, i)).or_insert_with(|| {
-                            forget_memo.clear();
-                            self.b.forget(e, i, &mut forget_memo)
-                        });
+                        e = self.b.forget(e, i, &mut forget_cache);
                     }
                     c = self.b.or(c, e);
                 }
@@ -2081,5 +2412,108 @@ mod tests {
         let (x, y) = (Bool(n - 1), Bool(n - 2));
         assert_eq!(b.xor(x, y), c.xor(x, y));
         assert_eq!(b.nodes, c.nodes);
+    }
+
+    fn eval_bdd(b: &Bools, node: Bool, env: u32) -> bool {
+        let mut cur = node;
+        loop {
+            let (v, lo, hi) = b.nodes[cur.0 as usize];
+            if v == TERMINAL {
+                return cur == Bool::TRUE;
+            }
+            cur = if (env >> v) & 1 != 0 { hi } else { lo };
+        }
+    }
+
+    fn build_random_pair(atoms: u32, steps: usize, seed: u64) -> (Bools, Vec<Bool>, Bools, Vec<Bool>) {
+        let mut state = seed;
+        let mut fwd = Bools::new();
+        let mut rev = Bools::new_reversed();
+        let mut fp = vec![Bool::FALSE, Bool::TRUE];
+        let mut rp = vec![Bool::FALSE, Bool::TRUE];
+        for a in 0..atoms {
+            fp.push(fwd.atom(Atom::Lane(Value(a)), a as usize));
+            rp.push(rev.atom(Atom::Lane(Value(a)), a as usize));
+        }
+        for _ in 0..steps {
+            let i = next(&mut state) as usize % fp.len();
+            let j = next(&mut state) as usize % fp.len();
+            let k = next(&mut state) as usize % fp.len();
+            let (fn_, rn) = match next(&mut state) % 5 {
+                0 => (fwd.and(fp[i], fp[j]), rev.and(rp[i], rp[j])),
+                1 => (fwd.or(fp[i], fp[j]), rev.or(rp[i], rp[j])),
+                2 => (fwd.xor(fp[i], fp[j]), rev.xor(rp[i], rp[j])),
+                3 => (fwd.not(fp[i]), rev.not(rp[i])),
+                _ => (fwd.ite(fp[i], fp[j], fp[k]), rev.ite(rp[i], rp[j], rp[k])),
+            };
+            fp.push(fn_);
+            rp.push(rn);
+        }
+        (fwd, fp, rev, rp)
+    }
+
+    #[test]
+    fn reversed_implies_given_and_forget_match_semantics() {
+        let atoms = 7u32;
+        let (mut fwd, fp, mut rev, rp) = build_random_pair(atoms, 180, 0x1234_5678_9ABC_DEF0);
+        let n_envs = 1u32 << atoms;
+        for idx in 0..fp.len() {
+            for env in 0..n_envs {
+                assert_eq!(eval_bdd(&fwd, fp[idx], env), eval_bdd(&rev, rp[idx], env));
+            }
+        }
+        // Exhaustively check `implies`, `given`, and `forget` against brute-force truth tables.
+        for i in 0..60 {
+            for j in 0..60 {
+                let (a, b) = (fp[i], fp[j]);
+                let (ra, rb) = (rp[i], rp[j]);
+                let want_imp = (0..n_envs).all(|e| !eval_bdd(&fwd, a, e) || eval_bdd(&fwd, b, e));
+                assert_eq!(fwd.implies(a, b), want_imp);
+                assert_eq!(rev.implies(ra, rb), want_imp);
+
+                let mut forced_mask = 0u32;
+                let mut forced_vals = 0u32;
+                for v in 0..atoms {
+                    let all_true = (0..n_envs)
+                        .filter(|&e| eval_bdd(&fwd, b, e))
+                        .all(|e| ((e >> v) & 1) != 0);
+                    let all_false = (0..n_envs)
+                        .filter(|&e| eval_bdd(&fwd, b, e))
+                        .all(|e| ((e >> v) & 1) == 0);
+                    if all_true {
+                        forced_mask |= 1 << v;
+                        forced_vals |= 1 << v;
+                    } else if all_false {
+                        forced_mask |= 1 << v;
+                    }
+                }
+                let g_fwd = fwd.given(a, b);
+                let g_rev = rev.given(ra, rb);
+                for env in 0..n_envs {
+                    let eff_env = (env & !forced_mask) | forced_vals;
+                    let want_given = eval_bdd(&fwd, a, eff_env);
+                    assert_eq!(eval_bdd(&fwd, g_fwd, env), want_given);
+                    assert_eq!(eval_bdd(&rev, g_rev, env), want_given);
+                }
+            }
+        }
+        let mut f_cache = Map::default();
+        let mut r_cache = Map::default();
+        for from in 0..=atoms as usize {
+            for idx in 0..60 {
+                let fg = fwd.forget(fp[idx], from, &mut f_cache);
+                let rg = rev.forget(rp[idx], from, &mut r_cache);
+                let mask_lo = (1u32 << from.min(atoms as usize)) - 1;
+                for env in 0..n_envs {
+                    let want_exists = (0..n_envs)
+                        .filter(|&e| (e & mask_lo) == (env & mask_lo))
+                        .any(|e| eval_bdd(&fwd, fp[idx], e));
+                    assert_eq!(eval_bdd(&fwd, fg, env), want_exists);
+                    assert_eq!(eval_bdd(&rev, rg, env), want_exists);
+                }
+            }
+        }
+        rev.clear();
+        assert!(rev.rev, "clear() must keep reversed variable ordering");
     }
 }
