@@ -1791,21 +1791,17 @@ fn install_gap() {
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+        let held = |s: &Spans| s.changes.iter().any(|c| c.3 && c.1 <= at && at < c.2);
         let mut s = spans();
-        if held(&s) {
-            while held(&s) {
-                s = spans_wait(s, crate::stall::Doing::Handler, at);
-            }
-            drop(s);
-            VIEW_CALLS[6].fetch_add(1, Relaxed);
-            return EXCEPTION_CONTINUE_EXECUTION;
+        let waited = held(&s);
+        while held(&s) {
+            s = spans_wait(s, crate::stall::Doing::Handler, at);
         }
         // Looked at under the spans' lock: no change begins meanwhile.
         let again = accessible(at, what == WRITE);
         drop(s);
         if again {
-            VIEW_CALLS[7].fetch_add(1, Relaxed);
+            VIEW_CALLS[if waited { 6 } else { 7 }].fetch_add(1, Relaxed);
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -3000,5 +2996,131 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_gap_ignores_queued_remapper_and_checks_accessibility_after_active_remap() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::Duration;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+
+        // Ensure `safecopy::on_fault` is registered first, then `on_gap` is prepended ahead of it
+        // (`AddVectoredExceptionHandler(1, ...)`), matching boot order when a committed-heap close
+        // precedes the first `XMemMapPhysicalPages`.
+        let mut stack_byte = [0u8; 1];
+        assert!(crate::safecopy::copy_known(stack_byte.as_ptr(), stack_byte.as_mut_ptr(), 1));
+
+        // SAFETY: reserve an isolated 64 KiB region owned solely by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 64 << 10, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null(), "reserve 64 KiB test span");
+        let at = base as usize;
+
+        // Install `on_gap` and widen `CHANGED` over `[at, at + 64 KiB)`.
+        drop(super::title_memory_remapping(at, 64 << 10));
+
+        // 1. Queued remapper (`c.3 == false`) behind an active `Reading`: faulting `safecopy`
+        //    under `Reading` must NOT wait on the queued remapper in `on_gap` (deadly embrace).
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let reading = super::title_memory_reading(at, 64 << 10);
+            let (queued_tx, queued_rx) = mpsc::sync_channel(1);
+            let remapper = std::thread::spawn(move || {
+                let _ = queued_tx.send(());
+                let _remap = super::title_memory_remapping(at, 64 << 10);
+            });
+            queued_rx.recv().expect("remapper started");
+            loop {
+                let s = super::spans();
+                if s.waiting > 0 && s.changes.iter().any(|c| c.1 == at && !c.3) {
+                    break;
+                }
+                drop(s);
+                std::thread::yield_now();
+            }
+            let mut dst = [0u8; 16];
+            let copied = crate::safecopy::copy_known(at as *const u8, dst.as_mut_ptr(), dst.len());
+            drop(reading);
+            remapper.join().expect("remapper unblocked once reader left");
+            let _ = done_tx.send(copied);
+        });
+        let copied = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader in on_gap deadlocked against queued remapper (c.3 == false)");
+        assert!(!copied, "uncommitted span must chain to safecopy::on_fault and return false");
+
+        // 2. Positive & negative controls for active remapping (`c.3 == true`):
+        //    - When an active remapper commits and populates `[at, at + 4096)`, a faulting reader
+        //      waits in `on_gap` and resumes (`EXCEPTION_CONTINUE_EXECUTION`), reading `0xA5`.
+        let ready = Arc::new(Barrier::new(2));
+        let ready_remap = Arc::clone(&ready);
+        let active_commit = std::thread::spawn(move || {
+            let remap = super::title_memory_remapping(at, 4096);
+            ready_remap.wait();
+            loop {
+                let s = super::spans();
+                if s.waiting > 0 {
+                    break;
+                }
+                drop(s);
+                std::thread::yield_now();
+            }
+            // SAFETY: commit and write within our reserved 64 KiB test span.
+            unsafe {
+                let page = VirtualAlloc(at as *const _, 4096, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!page.is_null());
+                std::ptr::write_bytes(page.cast::<u8>(), 0xA5, 16);
+            }
+            drop(remap);
+        });
+        ready.wait();
+        let mut dst = [0x00u8; 16];
+        assert!(
+            crate::safecopy::copy_known(at as *const u8, dst.as_mut_ptr(), dst.len()),
+            "active remapper that mapped the page must allow faulting read to resume"
+        );
+        assert_eq!(dst, [0xA5; 16]);
+        active_commit.join().expect("active commit remapper");
+
+        //    - When an active remapper unmaps/decommits the page, `on_gap` must check `accessible`
+        //      after waking and chain `EXCEPTION_CONTINUE_SEARCH` instead of infinite-faulting.
+        let ready2 = Arc::new(Barrier::new(2));
+        let ready_unmap = Arc::clone(&ready2);
+        let (unmap_tx, unmap_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let remap = super::title_memory_remapping(at, 4096);
+            // SAFETY: decommit our test page while holding `Remapping` (`c.3 == true`).
+            unsafe {
+                let _ = VirtualFree(at as *mut _, 4096, MEM_DECOMMIT);
+            }
+            ready_unmap.wait();
+            loop {
+                let s = super::spans();
+                if s.waiting > 0 {
+                    break;
+                }
+                drop(s);
+                std::thread::yield_now();
+            }
+            drop(remap);
+        });
+        ready2.wait();
+        std::thread::spawn(move || {
+            let mut out = [0u8; 16];
+            let ok = crate::safecopy::copy_known(at as *const u8, out.as_mut_ptr(), out.len());
+            let _ = unmap_tx.send(ok);
+        });
+        let ok_after_unmap = unmap_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("on_gap infinite-retried execution on an unmapped page after active remap ended");
+        assert!(!ok_after_unmap);
+
+        // SAFETY: release reserved region after all threads finished.
+        unsafe {
+            let _ = VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }
