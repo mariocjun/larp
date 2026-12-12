@@ -4688,34 +4688,21 @@ pub(super) mod gpu {
             [48u32, 0, 0, 0], // 0 of 48 lanes active (partial wave!) -> branch taken -> 0
         ];
         let partial_expected = [7u32, 7, 0];
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            // These shaders are compiled for wave32 hosts (`WaveSize(32)`); skip adapters
-            // (such as WARP, whose wave size is 4..16) that cannot run WaveSize(32) PSOs.
-            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-            let supports_wave32 = unsafe {
-                host.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS1,
-                        std::ptr::from_mut(&mut opts1).cast(),
-                        std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
-                    )
-                    .is_ok()
-            } && opts1.WaveLaneCountMin <= 32
-                && opts1.WaveLaneCountMax >= 32;
-            if !supports_wave32 {
-                continue;
-            }
-            let got = run(&host, &shader, &cases, None)
+        let hosts = wave_hosts(32);
+        if hosts.is_empty() {
+            eprintln!(
+                "skipping p4_4_wave64_emulation_readfirstlane_pair_and_ballot_dedup: no wave32 hardware adapter"
+            );
+            return;
+        }
+        for (label, host) in &hosts {
+            let got = run(host, &shader, &cases, None)
                 .unwrap_or_else(|e| panic!("{label} P4-4 readfirstlane/ballot: {e}"));
             assert_eq!(
                 got, expected,
                 "{label}: P4-4 readfirstlane_pair + ballot_dedup mismatch"
             );
-            let got_partial = run(&host, &partial_shader, &partial_cases, None)
+            let got_partial = run(host, &partial_shader, &partial_cases, None)
                 .unwrap_or_else(|e| panic!("{label} P4-4 partial-wave wave_wide: {e}"));
             assert_eq!(
                 got_partial, partial_expected,
