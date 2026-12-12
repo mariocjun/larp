@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod workers;
 mod barriers;
 mod byteviews;
 mod pix;
@@ -99,6 +100,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+mod ui_half;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -142,6 +144,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod wcslots;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

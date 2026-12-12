@@ -675,6 +675,10 @@ struct MeshAllocPlan {
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    /// The program tests a float's class (`v_cmp_class`): it looks for
+    /// infinities and NaNs, which the fast legacy multiply would make
+    /// where the legacy rule gives 0 ([`super::FAST_MUL_LEGACY`]).
+    has_class_check: bool,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -5653,9 +5657,13 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let has_class_check = insts().any(|i| {
+            matches!(i.name(), "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16")
+        });
         Lower {
             s,
             x,
+            has_class_check,
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
@@ -8433,6 +8441,15 @@ impl<'a> Lower<'a> {
             return self.s.m.f32(0);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // Not exact: the host's multiply where neither factor looks as if it
+        // may be an infinity or NaN ([`super::FAST_MUL_LEGACY`]).
+        if super::shader_opt() & super::FAST_MUL_LEGACY != 0
+            && !self.has_class_check
+            && !self.s.m.may_be_non_finite(a, 3)
+            && !self.s.m.may_be_non_finite(b, 3)
+        {
+            return m;
+        }
         // Both provably finite and non-negative: neither can be Inf/NaN/-0.0, so
         // plain `fmul` is 100% bit-exact everywhere and unlocks hardware FFMA.
         if self.s.m.is_provably_finite_f32(a, 6)

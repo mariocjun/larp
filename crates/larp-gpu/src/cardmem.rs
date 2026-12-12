@@ -388,6 +388,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    if frame % SUMMARY_FRAMES == 0 {
+        summary(p.level, used, budget, refused);
+    }
     if frame % 600 == 0 {
         tracing::debug!(
             level = p.level,
@@ -411,6 +414,85 @@ pub(crate) fn pressure_tick(frame: u64) {
              chooses); the nearest keep their detail longest"
         );
     }
+    drop(g);
+    // The pool's budget follows a new scene's demand while the card has room
+    // (`crate::pager` "The elastic budget"), outside the pressure's lock.
+    if let Some(f) = figures() {
+        crate::pager::elastic_tick(f.used, f.target());
+    }
+}
+
+/// Frames between two [`summary`] lines (about half a minute at 30).
+const SUMMARY_FRAMES: u64 = 900;
+
+/// The card's memory in one line, in every build: the use against the
+/// budget and target, the streamed textures' heaps and what they hold, the
+/// compaction (`crate::mips` `compact`), the pool and the pressure. The
+/// figures a run on a small card is judged by.
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+    let mb = |b: u64| b >> 20;
+    let Some(f) = figures() else { return };
+    let (heaps, taken) = crate::texheap::blocks()
+        .zip(crate::texheap::bytes())
+        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
+    let a = crate::hostmem::now();
+    let pools = a
+        .largest(crate::hostmem::Place::Card)
+        .iter()
+        .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [card_copies, owned, taken_wc, uploaded] = crate::shadow::card_held();
+    let [pieces, own_pieces, resting, large] = crate::pieces::held();
+    let [buffer_heaps, tile_heaps, fixed_heaps] = crate::heaps::card_census();
+    tracing::info!(
+        buffer_heaps = buffer_heaps[0],
+        buffer_heaps_free_mb = mb(buffer_heaps[1]),
+        buffer_heaps_largest_free_mb = mb(buffer_heaps[2]),
+        tile_heaps = tile_heaps[0] + fixed_heaps[0],
+        tile_heaps_free_mb = mb(tile_heaps[1] + fixed_heaps[1]),
+        fixed_tile_heaps = fixed_heaps[0],
+        fixed_tile_heaps_free_mb = mb(fixed_heaps[1]),
+        chunks_moved = crate::sparse::moved()[0],
+        chunks_moved_mb = mb(crate::sparse::moved()[1]),
+        "card memory heaps of placed buffers"
+    );
+    tracing::info!(
+        copies_card_mb = mb(card_copies),
+        copies_owned_mb = mb(owned),
+        copies_taken_wc_mb = mb(taken_wc),
+        copies_uploaded_mb = mb(uploaded),
+        geometry_pieces_mb = mb(pieces),
+        geometry_own_mb = mb(own_pieces),
+        geometry_resting_mb = mb(resting),
+        geometry_large_buffers = large,
+        "card memory copies and geometry"
+    );
+    tracing::info!(
+        pools = %pools,
+        free_in_layer_heaps_mb = free,
+        in_no_pool_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
+        card_mb = mb(f.used),
+        budget_mb = mb(f.budget),
+        target_mb = mb(f.target()),
+        heaps_mb = mb(heaps),
+        taken_mb = mb(taken),
+        kept_mb = mb(crate::mips::kept_bytes()),
+        moved,
+        moved_mb = mb(moved_bytes),
+        dropped,
+        no_room,
+        pool_mb = mb(pool),
+        pool_budget_mb = mb(pool_budget),
+        refused,
+        level,
+        // (Each host pipeline's code lies in the card's memory in no pool:
+        // what the driver holds grows with them.)
+        pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        "card memory summary"
+    );
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -582,10 +664,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
+        let [moved, moved_bytes, kept, refused] = crate::mips::compacted();
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB of them taken, {} MB in heaps of one texture; \
+             compacted since the start: {moved} textures moved ({} MB), {kept} kept ones dropped from sparse heaps, \
+             {refused} moves with no room",
             mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
+            mb(taken),
+            mb(all.saturating_sub(pooled)),
+            mb(moved_bytes)
         )
     });
     format!(
@@ -615,42 +703,6 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
-
-    #[test]
-    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
-        let gb = |n: u64| n << 30;
-        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
-        assert!(packs_on(true, false, gb(6) + (512 << 20)));
-        assert!(packs_on(true, false, gb(10) - 1));
-        // A larger AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, false, gb(10)));
-        assert!(!packs_on(true, false, gb(15)));
-        assert!(!packs_on(false, false, gb(6)));
-        assert!(!packs_on(false, false, gb(23)));
-    }
-
-    #[test]
-    fn copies_are_not_packed_by_default_under_wine() {
-        let gb = |n: u64| n << 30;
-        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
-        // as before.
-        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, true, gb(10) - 1));
-        assert!(!packs_on(false, true, gb(6)));
-    }
-
-    #[test]
-    fn alias_share_override_accepts_switch_words_and_whitespace() {
-        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
-            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
-        }
-        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
-            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
-        }
-        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
-            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
-        }
-    }
 
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
     const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
@@ -742,5 +794,41 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, gb(10) - 1));
+        // A larger AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, false, gb(10)));
+        assert!(!packs_on(true, false, gb(15)));
+        assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(23)));
+    }
+
+    #[test]
+    fn copies_are_not_packed_by_default_under_wine() {
+        let gb = |n: u64| n << 30;
+        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
+        // as before.
+        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
+        }
     }
 }

@@ -429,6 +429,43 @@ impl Module {
         }
     }
 
+    /// Whether `v` may be an infinity or a NaN by what makes it, looked at
+    /// `depth` instructions deep: a constant that is one; a float divide
+    /// (`v_rcp_f32`), `exp2`, `log2` or `rsqrt`; and through `fabs`,
+    /// `0 - x`, selects, phis and bitcasts, what they pass on. Anything
+    /// else (a load, a product, a sum) is taken as finite: a heuristic,
+    /// not a proof (the fast legacy multiply, `Lower::legacy_mul`; from
+    /// the VODKA fork, skuza-oss/vodka f9586a27).
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.float_k(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => float,
+                    Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f32" => {
+                        match args.first().and_then(|&op| self.int_value(op)) {
+                            // 21 Exp, 23 Log, 25 Rsqrt.
+                            Some(21 | 23 | 25) => true,
+                            // 6 FAbs.
+                            Some(6) if depth > 0 => args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1)),
+                            _ => false,
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b) if depth > 0 && float && self.float_k(*a) == Some(0.0) => {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => self.may_be_non_finite(*t, depth - 1) || self.may_be_non_finite(*f, depth - 1),
+                    Op::Phi(arms) if depth > 0 => arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1)),
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => self.may_be_non_finite(*x, depth - 1),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {

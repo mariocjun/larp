@@ -374,6 +374,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
+    /// The first bound target is a half-size interface copy
+    /// (`crate::ui_half`).
+    half_target: bool,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -2589,6 +2592,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
+            half_target,
             pipeline,
             heaps,
             graphics,
@@ -2650,6 +2654,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
+        *half_target = false;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -3028,6 +3033,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
@@ -3046,6 +3052,9 @@ impl State {
                 }
                 continue;
             };
+            if self.targets.is_empty() {
+                self.half_target = crate::ui_half::is_halved(texture);
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -3056,6 +3065,9 @@ impl State {
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            if self.targets.is_empty() {
+                self.half_target = crate::ui_half::is_halved(texture);
+            }
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -6817,11 +6829,16 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let half = hud.is_none() && frontend.is_none() && self.half_ui(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if half {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -6871,6 +6888,27 @@ impl State {
     fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
         map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
         scissors(list, &self.hud_scissors);
+    }
+
+    /// A draw into a half-size interface copy with the title's 4K
+    /// viewport: its viewports and scissors set halved, for the draw
+    /// (`crate::ui_half`). Whether they were (the caller puts them back).
+    fn half_ui(&mut self, list: &HostList) -> bool {
+        if !self.half_target || !crate::ui_half::exceeds(&self.viewports) {
+            return false;
+        }
+        let mut halved = std::mem::take(&mut self.hud_scissors);
+        halved.clear();
+        halved.extend(self.scissors.iter().map(crate::ui_half::scissor));
+        scissors(list, &halved);
+        self.hud_scissors = halved;
+        let mut vps = [D3D12_VIEWPORT::default(); 16];
+        let n = self.viewports.len().min(16);
+        for (to, v) in vps.iter_mut().zip(&self.viewports) {
+            *to = crate::ui_half::viewport(v);
+        }
+        viewports(list, &vps[..n]);
+        true
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -7115,12 +7153,17 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let half = hud.is_none() && self.half_ui(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             if hud.is_some() {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
+            if half {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }

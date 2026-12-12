@@ -38,6 +38,12 @@ pub fn set_default_present_cap(width: u32, height: u32) {
     }
 }
 
+/// Whether the output is known and fits in `width` x `height`: the size
+/// asked for at launch, else the cap on the title's own sizing.
+pub(crate) fn fits(width: u32, height: u32) -> bool {
+    SELECTED.get().or(MAX_IMPLICIT.get()).is_some_and(|&(w, h)| w <= width && h <= height)
+}
+
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
     resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
 }

@@ -132,8 +132,14 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// buffer holds. 1 MiB: at 4 MiB a 6 GB card's run had 764 MB of chunks
+/// mapped for 417-517 MB of pieces, a chunk staying for the last small
+/// piece in it; the mappings are made and undone behind an idle time
+/// (`crate::sparse`), so the churn stays small.
+const CHUNK: u64 = 1 << 20;
+/// Free runs of a large buffer looked at for room in chunks that already
+/// have memory ([`State::held_fit`]) before the first fit is taken.
+const FIT_LOOK: usize = 128;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -477,12 +483,14 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        let mut found = self.held_fit(n);
+        if found.is_none() {
+            for (&slot, b) in &mut self.buffers {
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
             }
         }
         let (slot, first) = match found {
@@ -509,6 +517,31 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    /// Room for `n` units in chunks of a reserved large buffer that have
+    /// memory already: its slot and first unit, taken. Each free run that
+    /// holds them is tried at its start and at its end (beside the next
+    /// piece), the first [`FIT_LOOK`] of a buffer. A piece placed so maps
+    /// nothing new, and the chunks a released piece left partly used fill
+    /// again before an empty one is mapped: the first fit alone took the
+    /// lowest free units, whether their chunk had memory or not.
+    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
+        let len = u64::from(n) * UNIT;
+        for (&slot, b) in &mut self.buffers {
+            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
+            let tries = fit_tries(free, n, FIT_LOOK);
+            if tries.is_empty() {
+                continue;
+            }
+            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
+            if let Some(i) = sparse.first_held(&ranges) {
+                let (run, at) = tries[i];
+                take_at(free, run, at, n);
+                return Some((slot, at));
+            }
+        }
+        None
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -634,6 +667,33 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
+/// Where `n` units may go, from the first `most` free runs that hold them:
+/// (the run's first unit, the first unit taken), at the run's start and,
+/// where it is longer, at its end.
+fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
+    let mut tries = Vec::new();
+    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
+        tries.push((run, run));
+        if len > n {
+            tries.push((run, run + len - n));
+        }
+    }
+    tries
+}
+
+/// Units `[at, at + n)` taken from the free run that starts at `run` (and
+/// holds them): what is left of the run before and after them stays free.
+fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
+    let Some(len) = free.remove(&run) else { return };
+    debug_assert!(run <= at && at + n <= run + len);
+    if at > run {
+        free.insert(run, at - run);
+    }
+    if run + len > at + n {
+        free.insert(at + n, run + len - at - n);
+    }
+}
+
 /// Units `[first, first + n)` free again, joined with their neighbours.
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
@@ -756,6 +816,31 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// For the card memory summary (`crate::cardmem`): the bytes of live
+/// pieces in large buffers, of pieces in buffers of their own, the bytes
+/// resting until their submissions finish, and the large buffers. Against
+/// the pool's count (the chunks mapped) it shows what the chunks hold
+/// that no piece uses.
+pub(crate) fn held() -> [u64; 4] {
+    let g = state();
+    let Some(s) = g.as_ref() else { return [0; 4] };
+    let mut out = [0u64; 4];
+    for p in s.pieces.values() {
+        let own = s.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+        out[usize::from(own)] += p.len;
+    }
+    out[2] = s
+        .resting
+        .iter()
+        .map(|(_, r)| match r {
+            Rest::Units(_, _, n, _) => u64::from(*n) * UNIT,
+            Rest::Own(slot) => s.buffers.get(slot).map_or(0, |b| u64::from(b.slots) * LARGE),
+        })
+        .sum();
+    out[3] = s.buffers.values().filter(|b| b.free.is_some()).count() as u64;
+    out
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -1198,7 +1283,7 @@ mod at {
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
-    pub(super) const COPY_WAITS: usize = 54;
+    // 54: the copy queue's waits for tile mappings, which it no longer has.
     pub(super) const RECTS_GONE: usize = 55;
     pub(super) const COUNTS: usize = 56;
 }
@@ -1214,11 +1299,6 @@ fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
 }
 
-/// The copy queue was told to wait for tile mappings of the pieces'
-/// buffers before a submission's copies (`Host::copies_behind_tiles`).
-pub(crate) fn copies_waited() {
-    add(COPY_WAITS, 1);
-}
 
 /// The rectangle expansion found a piece's system copy gone at submission
 /// (`crate::draw`): its vertices were zeroed.
@@ -1458,7 +1538,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
+         {:.2}, unmapped {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
@@ -1468,7 +1548,6 @@ pub(crate) fn report(frames: f64) {
         n.mapped,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
-        per(COPY_WAITS),
         n.refused,
         n.whole,
         mib(on_steps[0]),
@@ -1548,5 +1627,29 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fit_tries, give, take_at, take_units};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
+        // Runs: 0..4, 10..30, 40..42 (too short for 3).
+        let mut free = BTreeMap::from([(0, 4), (10, 20), (40, 2)]);
+        assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
+        assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
+        // Taken at a run's end: the start stays free; in its middle: both sides.
+        take_at(&mut free, 10, 27, 3);
+        assert_eq!(free, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
+        take_at(&mut free, 10, 12, 3);
+        assert_eq!(free, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
+        // Given back, the units join their neighbours again.
+        give(&mut free, 12, 3);
+        give(&mut free, 27, 3);
+        assert_eq!(free, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
+        assert_eq!(take_units(&mut free, 5), Some(10));
     }
 }
