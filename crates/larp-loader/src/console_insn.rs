@@ -36,8 +36,11 @@ mod insertq_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU32};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
@@ -377,7 +380,8 @@ impl Sites {
     fn find(&self, at: u64) -> Option<bool> {
         self.slots
             .iter()
-            .map(|s| s.load(Relaxed))
+            // Pair `Acquire` with `Release` in `Sites::put`.
+            .map(|s| s.load(Acquire))
             .take_while(|&v| v != 0)
             .find(|v| v >> 1 == at)
             .map(|v| v & 1 == 1)
@@ -388,12 +392,13 @@ impl Sites {
         let value = at << 1 | u64::from(patched);
         self.slots
             .iter()
-            .any(|s| s.compare_exchange(0, value, Relaxed, Relaxed).is_ok())
+            // Pair `Release` with `Acquire` loads in `Sites::find` and `Sites::full`.
+            .any(|s| s.compare_exchange(0, value, Release, Relaxed).is_ok())
     }
 
     /// Whether no slot is left.
     fn full(&self) -> bool {
-        self.slots.last().is_some_and(|s| s.load(Relaxed) != 0)
+        self.slots.last().is_some_and(|s| s.load(Acquire) != 0)
     }
 }
 
@@ -671,10 +676,36 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]), patching a wait
-/// ([`patch_wait`]) or replacing an `insertq` ([`insertq_thunk`]).
+/// Seqlock generation counter covering in-place instruction patches: a thread
+/// replacing a `clwb` ([`jump_over`]), patching a wait ([`patch_wait`]) or
+/// replacing an `insertq` ([`insertq_thunk`]) increments this to an odd value
+/// on entry and to the next even value on exit.
 #[cfg(windows)]
-static REPLACING: AtomicBool = AtomicBool::new(false);
+static REPLACING: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+pub(super) struct ReplacingGuard;
+
+#[cfg(windows)]
+pub(super) fn try_begin_replacing() -> Option<ReplacingGuard> {
+    // Pair `Acquire` with `Release` in `ReplacingGuard::drop` so a writer sees
+    // the previous writer's protection restore and site-table updates.
+    REPLACING
+        .fetch_update(Acquire, Relaxed, |v| {
+            (v & 1 == 0).then_some(v.wrapping_add(1))
+        })
+        .ok()
+        .map(|_| ReplacingGuard)
+}
+
+#[cfg(windows)]
+impl Drop for ReplacingGuard {
+    fn drop(&mut self) {
+        // Pair `Release` with `Acquire` load/fence in `emulate` so patched code
+        // bytes and site-table entries are visible before the even generation.
+        REPLACING.fetch_add(1, Release);
+    }
+}
 
 /// Decides, once and before any title code runs, whether `monitorx` and
 /// `mwaitx` are patched where they fault: when the host lacks them (on one
@@ -714,26 +745,37 @@ pub(crate) fn configure() {
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
+    // Pair `Acquire` with `Release` in `ReplacingGuard::drop`: if any writer
+    // is active (odd) or runs while `bytes` are copied (`after != before`),
+    // resume at `Rip` without decoding potentially torn instruction bytes.
+    let before = REPLACING.load(Acquire);
+    if before & 1 != 0 {
+        return -1;
+    }
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    // Pair `Acquire` fence with `try_begin_replacing` / `ReplacingGuard::drop`
+    // so none of the plain byte loads above can float past the seqlock re-check.
+    std::sync::atomic::fence(Acquire);
+    if REPLACING.load(Relaxed) != before {
+        return -1;
+    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
         // which Windows said is readable.
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
+        std::sync::atomic::fence(Acquire);
+        if REPLACING.load(Relaxed) != before {
+            return -1;
+        }
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else {
-        // Bytes read while another thread patched them may be a mix of old
-        // and new: resume at the same address, to fault again on the old
-        // instruction or run the new one.
-        let replacing = REPLACING.load(std::sync::atomic::Ordering::Acquire);
-        // The site is remembered before `REPLACING` clears, so a patch that
-        // finished after the bytes were read still shows here.
-        if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
+        if retry_undecoded(PATCHING.load(Relaxed), false, WAIT_SITES.find(rip)) {
             return -1;
         }
         // An `insertq` this thread faulted on became a call meanwhile: run it.
@@ -928,9 +970,9 @@ unsafe fn patch_wait(at: u64, op: Op) {
     let Some((old, new)) = wait_patch(op) else {
         return;
     };
-    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+    let Some(_replacing) = try_begin_replacing() else {
         return;
-    }
+    };
     // Another thread may have tried the site, or taken the last slot,
     // meanwhile; sites are remembered only by the thread that patches, and
     // a site is patched only where it can be remembered (a patched site
@@ -968,7 +1010,6 @@ unsafe fn patch_wait(at: u64, op: Op) {
             }
         }
     }
-    REPLACING.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// Writes `new` over `old` in `span` with one compare-exchange, the span
@@ -1198,16 +1239,16 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     if shift > 48 {
         return false;
     }
-    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+    let Some(_replacing) = try_begin_replacing() else {
         return false;
-    }
+    };
     let jump = (0xeb | u64::from(displacement as u8) << 8) << shift;
     let mask = 0xffff << shift;
     let mut old = 0;
     // SAFETY: an aligned word of code, made writable while it changes and
     // given its protection back; the store is atomic, so a thread running
     // the code sees the old instruction or the jump.
-    let replaced = unsafe {
+    unsafe {
         let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
@@ -1216,9 +1257,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
         }
         writable
-    };
-    REPLACING.store(false, std::sync::atomic::Ordering::Release);
-    replaced
+    }
 }
 
 #[cfg(test)]
@@ -1407,5 +1446,161 @@ mod tests {
             answers.put(0x1_000, !readable);
             assert_eq!(answers.get(0x1_000), Some(!readable));
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn emulate_retries_torn_insertq_and_clwb_during_concurrent_patch() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, M128A};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        struct StateReset {
+            page: *mut u8,
+            was_patching: bool,
+        }
+
+        impl Drop for StateReset {
+            fn drop(&mut self) {
+                super::REPLACING.store(0, SeqCst);
+                super::PATCHING.store(self.was_patching, SeqCst);
+                if !self.page.is_null() {
+                    // SAFETY: allocated by `VirtualAlloc` below.
+                    unsafe {
+                        VirtualFree(self.page.cast(), 0, MEM_RELEASE);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: allocates one private page for instruction decoding tests.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!page.is_null());
+        let _reset = StateReset {
+            page,
+            was_patching: super::PATCHING.load(SeqCst),
+        };
+
+        // Case 1: torn 6-byte `insertq xmm0, xmm1, imm8, imm8` split across an
+        // 8-byte boundary inside an aligned 16-byte span while another thread
+        // is replacing it with `call rel32; nop` (`[..., 0xFF, 0x90]`).
+        let rip_insertq = page as u64 + 4;
+        let torn_insertq: [u8; 6] = [0xF2, 0x0F, 0x78, 0xC1, 0xFF, 0x90];
+        // SAFETY: `page + 4..page + 10` lies inside our 4 KiB allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                torn_insertq.as_ptr(),
+                page.add(4),
+                torn_insertq.len(),
+            );
+        }
+
+        // SAFETY: `CONTEXT` is plain data.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = rip_insertq;
+        // SAFETY: `CONTEXT` union initialized above.
+        unsafe {
+            ctx.Anonymous.FltSave.XmmRegisters[0] = M128A {
+                Low: 0x1122_3344_5566_7788,
+                High: 0x99AA_BBCC_DDEE_FF00_u64 as i64,
+            };
+            ctx.Anonymous.FltSave.XmmRegisters[1] = M128A {
+                Low: u64::MAX,
+                High: 0,
+            };
+        }
+
+        let guard = super::try_begin_replacing().expect("acquire replacing seqlock");
+        assert!(
+            super::try_begin_replacing().is_none(),
+            "second concurrent writer must not enter while replacing seqlock is odd"
+        );
+        // SAFETY: `ctx` points to a valid synthetic exception context and `Rip` is readable.
+        let r1 = unsafe { super::emulate(&mut ctx) };
+        drop(guard);
+
+        assert_eq!(r1, -1, "torn insertq mid-patch must retry at Rip");
+        assert_eq!(
+            ctx.Rip, rip_insertq,
+            "torn insertq mid-patch must not advance Rip"
+        );
+        // SAFETY: union field initialized above.
+        let xmm0 = unsafe { ctx.Anonymous.FltSave.XmmRegisters[0] };
+        assert_eq!(
+            xmm0.Low, 0x1122_3344_5566_7788,
+            "torn insertq mid-patch must not corrupt XMM0.Low with torn immediate bytes"
+        );
+        assert_eq!(
+            xmm0.High, 0x99AA_BBCC_DDEE_FF00_u64 as i64,
+            "torn insertq mid-patch must not zero XMM0.High"
+        );
+
+        // Case 2: torn `clwb [rax]` / `eb 02` (`jump_over`) while `PATCHING` is
+        // false (e.g. hosts with native MONITORX or `LARP_PATCH_WAITS=0`).
+        let rip_clwb = page as u64 + 64;
+        let torn_clwb: [u8; 4] = [0x66, 0x02, 0xAE, 0x30];
+        // SAFETY: `page + 64..page + 68` lies inside our 4 KiB allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(torn_clwb.as_ptr(), page.add(64), torn_clwb.len());
+        }
+        // SAFETY: plain zeroed `CONTEXT`.
+        let mut ctx_clwb: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx_clwb.Rip = rip_clwb;
+        super::PATCHING.store(false, SeqCst);
+        let guard2 = super::try_begin_replacing().expect("acquire replacing seqlock");
+        // SAFETY: valid synthetic context and readable `Rip`.
+        let r2 = unsafe { super::emulate(&mut ctx_clwb) };
+        drop(guard2);
+
+        assert_eq!(
+            r2, -1,
+            "torn clwb mid-patch must retry even when wait PATCHING is disabled"
+        );
+        assert_eq!(ctx_clwb.Rip, rip_clwb);
+
+        // Case 3 (positive controls): once `REPLACING` returns to an even
+        // generation, a valid `insertq` emulates normally and `ud2` returns 0.
+        let clean_insertq: [u8; 6] = [0xF2, 0x0F, 0x78, 0xC1, 0x08, 0x10];
+        // SAFETY: `page + 4..page + 10` lies inside our 4 KiB allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                clean_insertq.as_ptr(),
+                page.add(4),
+                clean_insertq.len(),
+            );
+        }
+        // SAFETY: valid synthetic context and readable `Rip`.
+        let r3 = unsafe { super::emulate(&mut ctx) };
+        assert_eq!(r3, -1);
+        assert_eq!(ctx.Rip, rip_insertq + 6);
+        // SAFETY: union field initialized above.
+        let xmm0_after = unsafe { ctx.Anonymous.FltSave.XmmRegisters[0] };
+        assert_eq!(
+            xmm0_after.Low,
+            super::insertq(0x1122_3344_5566_7788, u64::MAX, 8, 0x10)
+        );
+        assert_eq!(xmm0_after.High, 0);
+
+        let rip_ud2 = page as u64 + 128;
+        // SAFETY: `page + 128..page + 130` lies inside our 4 KiB allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping([0x0Fu8, 0x0B].as_ptr(), page.add(128), 2);
+        }
+        // SAFETY: plain zeroed `CONTEXT`.
+        let mut ctx_ud2: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx_ud2.Rip = rip_ud2;
+        // SAFETY: valid synthetic context and readable `Rip`.
+        assert_eq!(unsafe { super::emulate(&mut ctx_ud2) }, 0);
+        assert_eq!(ctx_ud2.Rip, rip_ud2);
     }
 }
