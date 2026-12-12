@@ -268,8 +268,8 @@ static STATE: Mutex<Governor> = Mutex::new(Governor::new());
 pub fn set_ceiling_bits(bits: u32) {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let changed = g.set_ceiling_bits(bits);
-    CEILING_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
-    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
+    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Release);
+    CEILING_BITS.store(g.ceiling_bits(), Ordering::Release);
     if changed {
         LAST_WRITTEN_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
     }
@@ -279,8 +279,8 @@ pub fn set_ceiling_bits(bits: u32) {
 pub fn reassert_ceiling_bits(bits: u32) {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     g.reassert_ceiling_bits(bits);
-    CEILING_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
-    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
+    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Release);
+    CEILING_BITS.store(g.ceiling_bits(), Ordering::Release);
     LAST_WRITTEN_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
 }
 
@@ -295,14 +295,24 @@ pub fn set_menu_open(open: bool) {
 /// `LARP_LOD_GOVERNOR` is disabled.
 #[inline]
 pub fn effective_for_hold(asked_bits: u32) -> u32 {
-    if asked_bits == 0 || CEILING_BITS.load(Ordering::Relaxed) != asked_bits {
+    if asked_bits == 0 || CEILING_BITS.load(Ordering::Acquire) != asked_bits {
         return asked_bits;
     }
     if !crate::perf_flags::lod_governor() {
         return asked_bits;
     }
-    let eff = EFFECTIVE_BITS.load(Ordering::Relaxed);
-    if eff == 0 { asked_bits } else { eff }
+    let eff = EFFECTIVE_BITS.load(Ordering::Acquire);
+    if eff == 0 {
+        asked_bits
+    } else {
+        let asked = f32::from_bits(asked_bits);
+        let eff_f = f32::from_bits(eff);
+        if eff_f.is_finite() && asked.is_finite() && eff_f > asked {
+            asked_bits
+        } else {
+            eff
+        }
+    }
 }
 
 /// Last `f32` bits written to `LOD_SCALE_AT` by `lod_scale_once`, used to
@@ -331,7 +341,7 @@ pub fn clobbers() -> u64 {
 pub fn feed_frame_for_test(frame_us: u32, draws: u64) {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = g.observe_frame(true, MENU_OPEN.load(Ordering::Relaxed), frame_us, draws);
-    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
+    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Release);
 }
 
 /// Called once per presented title frame from `host::Meter::frame_at`.
@@ -350,7 +360,7 @@ pub(crate) fn on_frame(now: Instant, frame_us: u32, draws: u64) {
     };
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let _ = g.observe_frame_band(enabled, menu_open, frame_us, draws, low_ms, high_ms);
-    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
+    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Release);
     if !enabled {
         return;
     }

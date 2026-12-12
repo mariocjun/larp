@@ -1970,9 +1970,16 @@ fn compact_soon() {
     compact_due(compaction);
 }
 
-/// The look that was due: the store's trim, and the compaction's when that was due too.
+/// The look that was due: any deferred [`sent`] handles, the store's trim, and
+/// the compaction's when that was due too.
 fn compact_due(compaction: bool) {
-    with_mips(|m| m.store.trim());
+    let pending = std::mem::take(&mut *SENT_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    with_mips(|m| {
+        if !pending.is_empty() {
+            mark_sent(m, pending);
+        }
+        m.store.trim();
+    });
     if compaction {
         compact_look();
     }
