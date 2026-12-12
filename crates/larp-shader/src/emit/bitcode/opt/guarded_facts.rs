@@ -24,7 +24,7 @@
 //! shrinks).
 
 use super::super::{Bin, Cast, Func, Module, Op, Term, TypeDef, V, for_each_operand};
-use super::{Effect, dominates, map_operands};
+use super::{Effect, RelMask, dominates, map_operands};
 
 const MAX_SET: usize = 8;
 
@@ -196,6 +196,35 @@ fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
     }
 }
 
+fn implied_cmp_from_demand(m: &Module, v: V, d: &Facts) -> Option<bool> {
+    let V::Inst(id) = v else { return None };
+    let Op::Cmp(q, x, y) = m.insts[id as usize].op else {
+        return None;
+    };
+    let (pair, swapped) = RelMask::canonical_pair(x, y);
+    let mut rel = RelMask::TOP;
+    let mut any = false;
+    for &fid in d.t.as_slice() {
+        if let Op::Cmp(p, a, b) = m.insts[fid as usize].op {
+            let (fp, fsw) = RelMask::canonical_pair(a, b);
+            if fp == pair {
+                rel.refine(p, fsw, true);
+                any = true;
+            }
+        }
+    }
+    for &fid in d.f.as_slice() {
+        if let Op::Cmp(p, a, b) = m.insts[fid as usize].op {
+            let (fp, fsw) = RelMask::canonical_pair(a, b);
+            if fp == pair {
+                rel.refine(p, fsw, false);
+                any = true;
+            }
+        }
+    }
+    if any { rel.eval(q, swapped) } else { None }
+}
+
 fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
     if !d.known() {
         return None;
@@ -205,7 +234,7 @@ fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
     } else if implied_false(m, c, d, 8) {
         Some(false)
     } else {
-        None
+        implied_cmp_from_demand(m, c, d)
     }
 }
 
