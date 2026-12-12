@@ -150,8 +150,6 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
-    /// Its place in a heap shared with other copies (`crate::ownedslab`).
-    slab: Option<crate::ownedslab::Placed>,
     /// Of a small taken buffer's copy: its slot in a buffer shared with
     /// other such copies (`crate::wcslots`), at `base`.
     slot: Option<crate::wcslots::Slot>,
@@ -164,6 +162,92 @@ pub(crate) struct Shadow {
     /// write the bytes there, with no copy on the copy queue
     /// ([`owned_upload`]).
     direct: Option<crate::heapfeed::Direct>,
+}
+
+const PLACED_KEY: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5b82_1e9a_47c3_4f18_9e2a_7d0c_64a1_8f3d);
+
+/// Keeps `placed` attached to `buffer` as COM private data alongside
+/// [`crate::poolheap::hold`], so `ownedslab` live/kept accounting persists until
+/// the last COM reference to `buffer` dies (descriptor slots, command lists,
+/// or deferred retirements) rather than dropping early with [`Shadow`].
+fn hold_placed(buffer: &ID3D12Resource, placed: crate::ownedslab::Placed) -> bool {
+    attach_private_with(placed, |unknown| {
+        // SAFETY: `buffer` is a live `ID3D12Resource` and `unknown` owns one live COM ref.
+        unsafe { buffer.SetPrivateDataInterface(&PLACED_KEY, unknown) }
+    })
+}
+
+fn attach_private_with<T: Send + Sync + 'static>(
+    value: T,
+    attach: impl FnOnce(&windows::core::IUnknown) -> windows::core::Result<()>,
+) -> bool {
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU32;
+    use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+    use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+    #[repr(C)]
+    struct HoldMethods {
+        query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct Hold<T> {
+        methods: &'static HoldMethods,
+        refs: AtomicU32,
+        value: T,
+    }
+
+    impl<T: Send + Sync + 'static> Hold<T> {
+        const METHODS: HoldMethods = HoldMethods {
+            query: Self::query,
+            add_ref: Self::add_ref,
+            release: Self::release,
+        };
+
+        unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: caller pointers are valid for the query; `this` is a live `Hold<T>`.
+            unsafe {
+                if !iid.is_null() && *iid == IUnknown::IID {
+                    Self::add_ref(this);
+                    *out = this;
+                    return S_OK;
+                }
+                *out = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            // SAFETY: `this` is a live `Hold<T>`.
+            unsafe { &*this.cast::<Self>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            // SAFETY: `this` is a live `Hold<T>`.
+            let left = unsafe { &*this.cast::<Self>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+            if left == 0 {
+                // SAFETY: last COM ref, matching `Box::into_raw` below.
+                drop(unsafe { Box::from_raw(this.cast::<Self>()) });
+            }
+            left
+        }
+    }
+
+    let raw = Box::into_raw(Box::new(Hold {
+        methods: &Hold::<T>::METHODS,
+        refs: AtomicU32::new(1),
+        value,
+    }));
+    // SAFETY: `Hold<T>` starts with a `HoldMethods` pointer matching `IUnknown`'s vtable and refcount 1.
+    let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+    attach(&unknown).is_ok()
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2277,7 +2361,6 @@ impl Shadow {
             tail_zeroed: AtomicBool::new(false),
             readback: None,
             held: Default::default(),
-            slab: None,
             slot: None,
             base: 0,
             direct: None,
@@ -2367,14 +2450,15 @@ impl Shadow {
             Some(buffer)
         });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
-        let mut slab = None;
+        // committed buffer is. `placed` rides on `buffer` as COM private data
+        // alongside `poolheap::hold`, so a copy dropped before a descriptor
+        // slot, command list, or retired reference releases `buffer` keeps its
+        // live bytes and 16 MiB heap counted.
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap) && hold_placed(buffer, placed))?;
             Some(buffer)
         });
         let buffer = match pooled {
@@ -2397,7 +2481,6 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.slab = slab;
         shadow.taken = taken;
         shadow.direct = direct;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -6659,5 +6742,69 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+}
+
+#[cfg(test)]
+mod placed_hold_tests {
+    #[test]
+    fn placed_hold_survives_until_last_com_ref_drops_and_cleans_up_on_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER};
+        use windows::core::{GUID, IUnknown, Interface};
+
+        struct Probe(Arc<AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live = Arc::new(AtomicUsize::new(1));
+        let mut slot: Option<IUnknown> = None;
+        assert!(super::attach_private_with(Probe(Arc::clone(&live)), |unk| {
+            slot = Some(unk.clone());
+            Ok(())
+        }));
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        let attached = slot.take().expect("COM attachment retained");
+        let cloned = attached.clone();
+        // SAFETY: `attached` is our live COM `IUnknown`; test valid, missing, and null `QueryInterface`.
+        unsafe {
+            let vtbl = attached.vtable();
+            let mut out = std::ptr::null_mut();
+            assert_eq!(
+                (vtbl.QueryInterface)(attached.as_raw(), std::ptr::null(), std::ptr::null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                (vtbl.QueryInterface)(attached.as_raw(), &GUID::zeroed(), &mut out),
+                E_NOINTERFACE
+            );
+            assert!(out.is_null());
+            let mut queried: Option<IUnknown> = None;
+            assert!(
+                (vtbl.QueryInterface)(
+                    attached.as_raw(),
+                    &IUnknown::IID,
+                    std::ptr::from_mut(&mut queried).cast()
+                )
+                .is_ok()
+            );
+            assert!(queried.is_some());
+            drop(queried);
+        }
+        drop(attached);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(cloned);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+
+        let live_err = Arc::new(AtomicUsize::new(1));
+        assert!(!super::attach_private_with(Probe(Arc::clone(&live_err)), |_| {
+            Err(windows::core::Error::from(E_NOINTERFACE))
+        }));
+        assert_eq!(live_err.load(Ordering::SeqCst), 0);
     }
 }
