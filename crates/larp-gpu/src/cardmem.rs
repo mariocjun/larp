@@ -415,6 +415,9 @@ pub(crate) fn pressure_tick(frame: u64) {
         );
     }
     drop(g);
+    if card_over && crate::perf_flags::compact_guard() {
+        crate::heaps::reclaim_idle_card_spares(frame);
+    }
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = figures() {
@@ -447,6 +450,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let [card_copies, owned, taken_wc, uploaded] = crate::shadow::card_held();
     let [pieces, own_pieces, resting, large] = crate::pieces::held();
     let [buffer_heaps, tile_heaps, fixed_heaps] = crate::heaps::card_census();
+    let [spares_reclaimed, spares_reclaimed_bytes] = crate::heaps::spares_reclaimed();
+    let [compact_skipped, compact_cooldowns] = crate::mips::compact_guard_counts();
     tracing::info!(
         buffer_heaps = buffer_heaps[0],
         buffer_heaps_free_mb = mb(buffer_heaps[1]),
@@ -455,6 +460,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         tile_heaps_free_mb = mb(tile_heaps[1] + fixed_heaps[1]),
         fixed_tile_heaps = fixed_heaps[0],
         fixed_tile_heaps_free_mb = mb(fixed_heaps[1]),
+        idle_spares_reclaimed = spares_reclaimed,
+        idle_spares_reclaimed_mb = mb(spares_reclaimed_bytes),
         chunks_moved = crate::sparse::moved()[0],
         chunks_moved_mb = mb(crate::sparse::moved()[1]),
         "card memory heaps of placed buffers"
@@ -484,6 +491,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         moved_mb = mb(moved_bytes),
         dropped,
         no_room,
+        compact_skipped,
+        compact_cooldowns,
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
         refused,

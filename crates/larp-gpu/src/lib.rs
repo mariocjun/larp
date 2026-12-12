@@ -78,6 +78,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+pub mod lod_governor;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;

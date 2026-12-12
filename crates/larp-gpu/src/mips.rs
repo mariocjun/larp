@@ -2024,6 +2024,135 @@ static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the start: compaction looks skipped during a futility cooldown, and
+/// cooldowns entered (`LARP_COMPACT_GUARD`).
+static COMPACT_GUARD_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Frames [`CompactGuard`] waits after the start of a plateau before judging
+/// that relocations failed to shrink `pooled`: strictly above [`GOING_FRAMES`]
+/// (the two-frame descriptor linger plus retirement) so textures vacated in
+/// earlier passes have already been released back to D3D12MA.
+const COMPACT_GUARD_SETTLE_FRAMES: u64 = 6;
+/// GPU relocation bytes copied on a non-shrinking `pooled` plateau before
+/// entering cooldown.
+const COMPACT_GUARD_FUTILE_BYTES: u64 = 64 << 20;
+/// Consecutive all-refused passes (`moved == 0 && refused > 0`) on a
+/// non-shrinking plateau before entering cooldown.
+const COMPACT_GUARD_REFUSED_PASSES: u32 = 6;
+/// Frames to pause [`compact_look`] after a futile plateau (~10-15 s in play;
+/// `Store::trim` still runs every submission).
+const COMPACT_GUARD_COOLDOWN_FRAMES: u64 = 300;
+
+/// Guards [`compact_look`] against futile GPU texture-copy churn when the card
+/// is held over target by non-streamed pools while `Streamed` heaps are already
+/// dense or pinned by non-movable handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactGuard {
+    window_pooled: u64,
+    window_frame: u64,
+    futile_bytes: u64,
+    refused_passes: u32,
+    cooldown_until: u64,
+    cooldown_free: u64,
+}
+
+impl CompactGuard {
+    const NEW: Self = Self {
+        window_pooled: 0,
+        window_frame: 0,
+        futile_bytes: 0,
+        refused_passes: 0,
+        cooldown_until: 0,
+        cooldown_free: 0,
+    };
+
+    /// Whether [`compact_look`] may run at `frame` given `pooled` heap bytes,
+    /// `taken` bytes in those heaps, and heap `block` size.
+    fn may_run(&mut self, frame: u64, pooled: u64, taken: u64, block: u64) -> bool {
+        let free = pooled.saturating_sub(taken);
+        if frame < self.cooldown_until {
+            let shrunk = self.window_pooled != 0 && pooled < self.window_pooled;
+            let free_surge = block != 0
+                && free >= self.cooldown_free.saturating_add(block.saturating_mul(2));
+            if shrunk || free_surge {
+                self.cooldown_until = 0;
+                self.reset_window(frame, pooled);
+                return true;
+            }
+            return false;
+        }
+        if self.cooldown_until != 0 {
+            self.cooldown_until = 0;
+            self.window_pooled = 0;
+            self.futile_bytes = 0;
+            self.refused_passes = 0;
+        } else if self.window_pooled != 0 && pooled < self.window_pooled {
+            self.reset_window(frame, pooled);
+        }
+        true
+    }
+
+    /// Records the outcome of one [`compact_look`] pass; returns `true` when
+    /// the pass enters a new cooldown.
+    fn observe_pass(
+        &mut self,
+        frame: u64,
+        pooled: u64,
+        taken: u64,
+        moved: u64,
+        moved_bytes: u64,
+        refused: u32,
+    ) -> bool {
+        if moved == 0 && refused == 0 {
+            if self.window_pooled != 0 && pooled < self.window_pooled {
+                self.reset_window(frame, pooled);
+            }
+            return false;
+        }
+        if self.window_pooled == 0 || pooled != self.window_pooled {
+            // First active pass, a heap was freed (`pooled < window_pooled`), or
+            // new heaps grew for streaming demand (`pooled > window_pooled`):
+            // anchor a fresh settle window at this plateau.
+            self.window_pooled = pooled;
+            self.window_frame = frame;
+            self.futile_bytes = moved_bytes;
+            self.refused_passes = u32::from(moved == 0 && refused > 0);
+            return false;
+        }
+        self.futile_bytes = self.futile_bytes.saturating_add(moved_bytes);
+        if moved == 0 && refused > 0 {
+            self.refused_passes = self.refused_passes.saturating_add(1);
+        } else if moved > 0 {
+            self.refused_passes = 0;
+        }
+        let settled = frame.saturating_sub(self.window_frame) >= COMPACT_GUARD_SETTLE_FRAMES;
+        if settled
+            && (self.futile_bytes >= COMPACT_GUARD_FUTILE_BYTES
+                || self.refused_passes >= COMPACT_GUARD_REFUSED_PASSES)
+        {
+            self.cooldown_until = frame.saturating_add(COMPACT_GUARD_COOLDOWN_FRAMES);
+            self.cooldown_free = pooled.saturating_sub(taken);
+            self.futile_bytes = 0;
+            self.refused_passes = 0;
+            return true;
+        }
+        false
+    }
+
+    fn reset_window(&mut self, frame: u64, pooled: u64) {
+        self.window_pooled = pooled;
+        self.window_frame = frame;
+        self.futile_bytes = 0;
+        self.refused_passes = 0;
+    }
+}
+
+static COMPACT_GUARD: Mutex<CompactGuard> = Mutex::new(CompactGuard::NEW);
+
+fn pooled_and_taken() -> Option<(u64, u64)> {
+    let ([_, pooled, all], [_, taken_all]) = (crate::texheap::blocks()?, crate::texheap::bytes()?);
+    Some((pooled, taken_all.saturating_sub(all.saturating_sub(pooled))))
+}
 
 /// The subresources of a texture of `desc` with one plane; none for a format
 /// of several planes (depth with stencil, video).
@@ -2066,6 +2195,19 @@ struct Group {
 /// under it again where nothing changed meanwhile ([`movable`]).
 fn compact_look() {
     let Some(host) = crate::host::host() else { return };
+    let guard_on = crate::perf_flags::compact_guard();
+    if guard_on && let Some((pooled, taken)) = pooled_and_taken() {
+        let frame = crate::frame::current();
+        let block = crate::texheap::block();
+        let allowed = COMPACT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .may_run(frame, pooled, taken, block);
+        if !allowed {
+            COMPACT_GUARD_COUNTS[0].fetch_add(1, Relaxed);
+            return;
+        }
+    }
     let Some(order) = with_mips(compact) else { return };
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     let mut placed = Vec::new();
@@ -2085,35 +2227,47 @@ fn compact_look() {
         bytes += size;
         placed.push((g, new, count, size));
     }
-    if placed.is_empty() {
-        return;
-    }
-    let (moved, bytes) = with_mips(|m| {
-        let (mut moved, mut bytes) = (0u64, 0u64);
-        for (g, new, count, size) in placed {
-            if !still_movable(m, &g) {
-                // (The texture placed for it goes with `new`.)
-                continue;
+    let (moved, bytes) = if placed.is_empty() {
+        (0u64, 0u64)
+    } else {
+        let (moved, bytes) = with_mips(|m| {
+            let (mut moved, mut bytes) = (0u64, 0u64);
+            for (g, new, count, size) in placed {
+                if !still_movable(m, &g) {
+                    // (The texture placed for it goes with `new`.)
+                    continue;
+                }
+                let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+                for &handle in &g.handles {
+                    let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+                    let Some((first, shape, _)) = r.shown.clone() else { continue };
+                    exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+                    r.shown = Some((first, shape, new.clone()));
+                }
+                if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+                    && Arc::ptr_eq(&s.hosted, &g.hosted)
+                {
+                    s.hosted = new;
+                }
+                moved += 1;
+                bytes += size;
             }
-            let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
-            for &handle in &g.handles {
-                let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-                let Some((first, shape, _)) = r.shown.clone() else { continue };
-                exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
-                r.shown = Some((first, shape, new.clone()));
-            }
-            if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-                && Arc::ptr_eq(&s.hosted, &g.hosted)
-            {
-                s.hosted = new;
-            }
-            moved += 1;
-            bytes += size;
-        }
+            (moved, bytes)
+        });
+        COMPACTED[0].fetch_add(moved, Relaxed);
+        COMPACTED[1].fetch_add(bytes, Relaxed);
         (moved, bytes)
-    });
-    COMPACTED[0].fetch_add(moved, Relaxed);
-    COMPACTED[1].fetch_add(bytes, Relaxed);
+    };
+    if guard_on && (moved > 0 || refused > 0) && let Some((pooled, taken)) = pooled_and_taken() {
+        let frame = crate::frame::current();
+        let entered = COMPACT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_pass(frame, pooled, taken, moved, bytes, refused);
+        if entered {
+            COMPACT_GUARD_COUNTS[1].fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// Whether `g` may still be moved, under the handles' lock again: each of
@@ -2205,6 +2359,85 @@ fn compact(m: &mut Mips) -> Option<Vec<Group>> {
 /// moves refused for room.
 pub(crate) fn compacted() -> [u64; 4] {
     std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+/// Compaction looks skipped during a futility cooldown and cooldowns entered
+/// since the start (`LARP_COMPACT_GUARD`).
+pub(crate) fn compact_guard_counts() -> [u64; 2] {
+    std::array::from_fn(|i| COMPACT_GUARD_COUNTS[i].load(Relaxed))
+}
+
+#[cfg(test)]
+mod compact_guard_tests {
+    use super::{
+        COMPACT_GUARD_COOLDOWN_FRAMES, COMPACT_GUARD_FUTILE_BYTES, COMPACT_GUARD_REFUSED_PASSES,
+        COMPACT_GUARD_SETTLE_FRAMES, CompactGuard,
+    };
+
+    const B: u64 = 32 << 20;
+
+    #[test]
+    fn productive_compaction_that_shrinks_pooled_never_cools_down() {
+        let mut g = CompactGuard::NEW;
+        let mut pooled = 30 * B;
+        let taken = 17 * B;
+        for step in 0..20u64 {
+            let frame = 100 + step * 4;
+            assert!(g.may_run(frame, pooled, taken, B));
+            // Move 24 MiB, and every second pass (8 frames) a 32 MiB heap empties and goes back.
+            if step % 2 == 1 {
+                pooled -= B;
+            }
+            assert!(!g.observe_pass(frame, pooled, taken, 12, 24 << 20, 0));
+        }
+        assert_eq!(g.cooldown_until, 0);
+    }
+
+    #[test]
+    fn sub_settle_frame_passes_wait_for_retired_textures_before_cooling() {
+        let mut g = CompactGuard::NEW;
+        let pooled = 20 * B;
+        let taken = 17 * B;
+        // Three passes within frames 100..104 (< COMPACT_GUARD_SETTLE_FRAMES) copy 72 MiB total:
+        // must NOT trigger cooldown before the 3-frame linger + retirement window has elapsed.
+        for f in [100u64, 102, 104] {
+            assert!(g.may_run(f, pooled, taken, B));
+            assert!(!g.observe_pass(f, pooled, taken, 16, 24 << 20, 0));
+        }
+        // Once >= 6 frames have elapsed with `pooled` still unchanged, the next pass triggers cooldown.
+        let settle_frame = 100 + COMPACT_GUARD_SETTLE_FRAMES;
+        assert!(g.may_run(settle_frame, pooled, taken, B));
+        assert!(g.observe_pass(settle_frame, pooled, taken, 4, 4 << 20, 0));
+        assert_eq!(g.cooldown_until, settle_frame + COMPACT_GUARD_COOLDOWN_FRAMES);
+        assert!(!g.may_run(settle_frame + 10, pooled, taken, B));
+        // Cooldown expires naturally at `cooldown_until`.
+        assert!(g.may_run(settle_frame + COMPACT_GUARD_COOLDOWN_FRAMES, pooled, taken, B));
+    }
+
+    #[test]
+    fn early_wakeup_fires_when_two_blocks_of_new_free_space_appear_or_pooled_shrinks() {
+        let mut g = CompactGuard::NEW;
+        let pooled = 20 * B;
+        let taken = 17 * B;
+        assert!(!g.observe_pass(10, pooled, taken, 20, COMPACT_GUARD_FUTILE_BYTES, 0));
+        assert!(g.observe_pass(10 + COMPACT_GUARD_SETTLE_FRAMES, pooled, taken, 1, 1 << 20, 0));
+        assert!(!g.may_run(20, pooled, taken, B));
+        // Small churn (< 2 * B new free space) stays in cooldown.
+        assert!(!g.may_run(25, pooled, taken - B, B));
+        // A scene release freeing >= 2 * B (64 MiB) reopens compaction immediately.
+        assert!(g.may_run(30, pooled, taken - 2 * B, B));
+        assert_eq!(g.cooldown_until, 0);
+
+        // Likewise, if `Store::trim` drops kept textures and `pooled` shrinks while cooling, wake up.
+        assert!(!g.observe_pass(40, pooled, taken, 0, 0, 4));
+        for step in 1..COMPACT_GUARD_REFUSED_PASSES {
+            let f = 40 + u64::from(step) + 1;
+            let cooled = g.observe_pass(f, pooled, taken, 0, 0, 4);
+            assert_eq!(cooled, step + 1 == COMPACT_GUARD_REFUSED_PASSES);
+        }
+        assert!(!g.may_run(50, pooled, taken, B));
+        assert!(g.may_run(51, pooled - B, taken, B));
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

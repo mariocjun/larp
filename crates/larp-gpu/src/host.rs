@@ -16785,6 +16785,7 @@ struct Meter {
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
+    frame_drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -16799,12 +16800,14 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             since: now,
             frames: 0,
             line_frames: 0,
             headline: Headline::default(),
-            drawn: crate::draw::drawn(),
+            drawn,
+            frame_drawn: drawn,
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -16855,10 +16858,13 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        let drawn_now = crate::draw::drawn();
+        let frame_draws = drawn_now.saturating_sub(std::mem::replace(&mut self.frame_drawn, drawn_now));
         if let Some(before) = self.presented.replace(now) {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
             crate::watch::note_frame_us(u64::from(us));
+            crate::lod_governor::on_frame(now, us, frame_draws);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

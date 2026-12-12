@@ -73,6 +73,33 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Whether `mips::compact_look` pauses futile texture relocations after a
+/// multi-frame window fails to free a heap block, and `cardmem::pressure_tick`
+/// reclaims cold empty card-buffer spare heaps while over target
+/// (`LARP_COMPACT_GUARD`, default on).
+#[inline]
+pub(crate) fn compact_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_COMPACT_GUARD").unwrap_or(true);
+        tracing::info!(on, "perf: mip compaction futility guard & cold spare reclaim (LARP_COMPACT_GUARD)");
+        on
+    })
+}
+
+/// Whether the closed-loop frame-time world LOD governor (`larp_gpu::lod_governor`)
+/// adapts `object_detail_distance` below its configured ceiling when 3D world
+/// frame times exceed the 30+ FG 2x target band (`LARP_LOD_GOVERNOR`, default on).
+#[inline]
+pub fn lod_governor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_LOD_GOVERNOR").unwrap_or(true);
+        tracing::info!(on, "perf: closed-loop frame-time LOD governor (LARP_LOD_GOVERNOR)");
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

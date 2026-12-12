@@ -261,9 +261,10 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   from, made once in a block above the loops and branches that use it
 ///   (opt-in; `255` enables it with every established pass).
 ///   256 the host's float multiply for the legacy multiply family
-///   ([`FAST_MUL_LEGACY`]): not exact.
-///   512 backward guarded-demand simplification (opt-in; default keeps it
-///   off, `0x3ff` enables all passes).
+///   ([`FAST_MUL_LEGACY`]): opt-in (`0x100`), not exact on `0 * Inf/NaN`.
+///   512 backward guarded-demand simplification (opt-in; default `127`
+///   keeps it off, `639` enables it with the established passes, `767` /
+///   `0x2ff` enables all exact passes, `0x3ff` also enables `FAST_MUL_LEGACY`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -291,26 +292,26 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let default = bitcode::opt::DEFAULT | FAST_MUL_LEGACY;
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY;
-    parsed.map_or(default, |n| n & all)
+    parsed.map_or(bitcode::opt::DEFAULT, |n| n & all)
 }
 
-/// [`shader_opt`]'s bit for the legacy multiply family (`v_mul_legacy_f32`,
-/// `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the host's plain float
-/// multiply, where neither factor looks as if it may be an infinity or NaN
-/// (`Module::may_be_non_finite`) and the program tests no float's class:
-/// `0 x inf` is then NaN, not 0, where the heuristic is wrong. The legacy
-/// rule cost a compare pair, an or and a select per multiply: the hottest
-/// mesh programs of a city frame run 861 and 384 of them, and their GPU
-/// time fell 20% and 11% without (RTX 3060 Laptop, series-s). From the
-/// VODKA fork (skuza-oss/vodka), which ships it on by default.
+/// [`shader_opt`]'s opt-in bit (`0x100`) for the legacy multiply family
+/// (`v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the host's
+/// plain float multiply, where neither factor looks as if it may be an
+/// infinity or NaN (`Module::may_be_non_finite`) and the program tests no
+/// float's class: `0 x inf` is then NaN, not 0, where the heuristic is wrong
+/// (kept off in the default `127` mask so default translation stays IEEE/DX10
+/// bit-exact on buffer loads).
 pub(crate) const FAST_MUL_LEGACY: u32 = 256;
 
 #[test]
-fn shader_opt_has_the_fast_legacy_multiply_by_default() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+fn shader_opt_fast_legacy_multiply_is_opt_in_bit_256() {
+    assert_eq!(parse_shader_opt(None), bitcode::opt::DEFAULT);
+    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
+    assert_eq!(parse_shader_opt(Some("0x2ff")), bitcode::opt::ALL);
+    assert_eq!(parse_shader_opt(Some("0x3ff")), bitcode::opt::ALL | FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("255")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0")), 0);
 }

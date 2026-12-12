@@ -201,6 +201,7 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    larp_gpu::lod_governor::set_menu_open(open);
 }
 
 #[cfg(test)]
@@ -954,7 +955,9 @@ pub fn lod_scale_at(at: usize) {
 /// The value the [`LOD_KEY`] option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
-    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+    let bits = want.map_or(0, |v| (v as f32).to_bits());
+    LOD_WANT.store(bits, Ordering::Relaxed);
+    larp_gpu::lod_governor::set_ceiling_bits(bits);
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -997,16 +1000,22 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
-    let want = LOD_WANT.load(Ordering::Relaxed);
+    let asked = LOD_WANT.load(Ordering::Relaxed);
+    let want = larp_gpu::lod_governor::effective_for_hold(asked);
+    let prev_written = larp_gpu::lod_governor::last_written_bits();
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
-    if lod_say(&LOD_SAID) {
-        tracing::info!(
-            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
-            f32::from_bits(want),
-            f32::from_bits(was)
-        );
+    larp_gpu::lod_governor::note_written(want);
+    if prev_written == 0 || was != prev_written {
+        larp_gpu::lod_governor::note_clobber();
+        if lod_say(&LOD_SAID) {
+            tracing::info!(
+                "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+                f32::from_bits(want),
+                f32::from_bits(was)
+            );
+        }
     }
 }
 
@@ -1575,6 +1584,7 @@ mod tests {
     impl Drop for LodGlobals {
         fn drop(&mut self) {
             LOD_WANT.store(self.0, Ordering::Relaxed);
+            larp_gpu::lod_governor::set_ceiling_bits(self.0);
             LOD_SCALE_AT.store(self.1, Ordering::Relaxed);
             QUEUED.store(self.2, Ordering::Relaxed);
             state().take();
@@ -1712,6 +1722,49 @@ mod tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    /// Governor steps write the adapted scale into `LOD_SCALE_AT` without
+    /// spending `LOD_SAID`'s sixteen title-clobber warnings, while a genuine
+    /// title overwrite (`1.0` or `0.0`) still counts as a clobber and restores
+    /// the governed scale.
+    #[test]
+    fn governor_steps_do_not_burn_clobber_quota_while_title_overwrites_do() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let prev_said = super::LOD_SAID.swap(0, Ordering::Relaxed);
+        let mut cell = 1.0f32.to_bits();
+        LOD_SCALE_AT.store(std::ptr::addr_of_mut!(cell) as usize, Ordering::Relaxed);
+        super::lod_want(Some(0.75));
+        larp_gpu::lod_governor::note_written(0);
+
+        let before_clobbers = larp_gpu::lod_governor::clobbers();
+        // Initial correction from title's 1.0 -> 0.75 counts as 1 clobber.
+        super::lod_scale_once();
+        assert_eq!(f32::from_bits(cell), 0.75);
+        assert_eq!(larp_gpu::lod_governor::clobbers(), before_clobbers + 1);
+        let said_after_init = super::LOD_SAID.load(Ordering::Relaxed);
+
+        if larp_gpu::lod_governor::effective_for_hold(0.75f32.to_bits()) != 0 {
+            for _ in 0..larp_gpu::lod_governor::WINDOW_FRAMES {
+                larp_gpu::lod_governor::feed_frame_for_test(64_000, 7_500);
+            }
+            // Governor stepped 0.75 -> 0.71 while `cell` still holds our 0.75:
+            // `lod_scale_once` writes 0.71 without counting a title clobber.
+            if larp_gpu::lod_governor::effective_for_hold(0.75f32.to_bits()) == 0.71f32.to_bits() {
+                super::lod_scale_once();
+                assert_eq!(f32::from_bits(cell), 0.71);
+                assert_eq!(larp_gpu::lod_governor::clobbers(), before_clobbers + 1);
+                assert_eq!(super::LOD_SAID.load(Ordering::Relaxed), said_after_init);
+
+                // Now the title clobbers `cell` back to 1.0: restored to 0.71 and counted.
+                cell = 1.0f32.to_bits();
+                super::lod_scale_once();
+                assert_eq!(f32::from_bits(cell), 0.71);
+                assert_eq!(larp_gpu::lod_governor::clobbers(), before_clobbers + 2);
+            }
+        }
+        super::LOD_SAID.store(prev_said, Ordering::Relaxed);
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:

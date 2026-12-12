@@ -175,6 +175,10 @@ struct Heap<T = ID3D12Heap> {
     free: Free,
     /// Its size ([`heap_size`] or [`TILE_HEAP`] when it was made).
     size: u64,
+    /// Last title frame that placed a piece in this heap or emptied it; used
+    /// only to release cold peak-water-mark spares after [`IDLE_SPARE_FRAMES`]
+    /// while the card is over target.
+    last_used_frame: u64,
 }
 
 impl<T> Heap<T> {
@@ -323,7 +327,13 @@ enum HeapRequest<T> {
 
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
+    #[cfg(test)]
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        self.request_at(len, 0, now)
+    }
+
+    /// Take an existing fit at `frame` before consulting the growth cooldown.
+    fn request_at(&mut self, len: u64, frame: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
         let fullest = self
             .heaps
             .iter()
@@ -338,9 +348,27 @@ impl<T: Clone> Pool<T> {
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.last_used_frame = frame;
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
+    }
+
+    /// Takes any completely empty heap in this pool that has sat untouched for
+    /// at least `idle_frames` up to `frame` (so an active boundary spare
+    /// touched every frame is never churned, while a cold high-water-mark
+    /// spare is reclaimed when the card is over target).
+    fn reclaim_idle_empty(&mut self, frame: u64, idle_frames: u64) -> Vec<Heap<T>> {
+        let mut out = Vec::new();
+        for slot in &mut self.heaps {
+            let reclaim = slot
+                .as_ref()
+                .is_some_and(|h| h.empty() && frame.saturating_sub(h.last_used_frame) >= idle_frames);
+            if reclaim && let Some(h) = slot.take() {
+                out.push(h);
+            }
+        }
+        out
     }
 }
 
@@ -354,6 +382,12 @@ pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Cold empty card-side spare heaps reclaimed under over-target pressure, and
+/// their bytes (`LARP_COMPACT_GUARD`).
+static SPARES_RECLAIMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Consecutive frames an empty card-side spare heap must sit with zero takes
+/// before pressure reclaim releases it (~6 s at 30 fps).
+const IDLE_SPARE_FRAMES: u64 = 180;
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -374,7 +408,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 /// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
+    let frame = crate::frame::current();
+    let attempt = match pools()[kind as usize].request_at(len, frame, Instant::now)? {
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
@@ -430,6 +465,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         free: Free::first_taken(size, len),
         size,
+        last_used_frame: frame,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -461,11 +497,15 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    let frame = crate::frame::current();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if h.empty() {
+            h.last_used_frame = frame;
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -690,6 +730,7 @@ pub(crate) fn tiles_fuller(pool: crate::hostmem::Pool, len: u64, than_free: u64)
             .min_by_key(|&(free, ..)| free)?;
         let h = p.heaps[i].as_mut()?;
         h.free.take(at, n, len);
+        h.last_used_frame = crate::frame::current();
         (h.heap.clone(), i, at)
     };
     crate::hostmem::piece(pool, kind.place(), len);
@@ -721,6 +762,42 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+/// Releases empty card-side spare heaps (`Kind::Card`, `Kind::CardTiles`,
+/// `Kind::CardTilesFixed`) that have sat completely idle for at least
+/// [`IDLE_SPARE_FRAMES`] while the card is over target; drops D3D12 heaps
+/// outside `POOLS`.
+pub(crate) fn reclaim_idle_card_spares(frame: u64) -> [u64; 2] {
+    let released: Vec<Heap> = {
+        let mut pools = pools();
+        let mut out = Vec::new();
+        for kind in [Kind::Card, Kind::CardTiles, Kind::CardTilesFixed] {
+            out.extend(pools[kind as usize].reclaim_idle_empty(frame, IDLE_SPARE_FRAMES));
+        }
+        out
+    };
+    let (mut count, mut bytes) = (0u64, 0u64);
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        count += 1;
+        bytes += h.size;
+        drop(h);
+    }
+    if count > 0 {
+        SPARES_RECLAIMED[0].fetch_add(count, Ordering::Relaxed);
+        SPARES_RECLAIMED[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    [count, bytes]
+}
+
+/// Cold empty card-side spare heaps reclaimed since the start, and their bytes.
+pub(crate) fn spares_reclaimed() -> [u64; 2] {
+    [
+        SPARES_RECLAIMED[0].load(Ordering::Relaxed),
+        SPARES_RECLAIMED[1].load(Ordering::Relaxed),
+    ]
 }
 
 /// For the card memory summary (`crate::cardmem`): of the card's buffer
@@ -828,7 +905,12 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap {
+                heap: 17u8,
+                free: Free::first_taken(HEAP, HEAP),
+                size: HEAP,
+                last_used_frame: 0,
+            })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -1007,5 +1089,49 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn cold_empty_spares_reclaim_after_idle_window_while_active_spares_stay() {
+        let mut free_empty = Free::first_taken(SMALL_CARD_HEAP, STEP);
+        free_empty.give_back(0, STEP);
+        // Heap 1 is completely full (`0` bytes free), so the boundary spill lands on spare Heap 0.
+        let free_busy = Free::first_taken(SMALL_CARD_HEAP, SMALL_CARD_HEAP);
+        let mut pool = Pool {
+            heaps: vec![
+                // Heap 0: empty since frame 100 (cold at frame 280).
+                Some(Heap {
+                    heap: 1u8,
+                    free: free_empty,
+                    size: SMALL_CARD_HEAP,
+                    last_used_frame: 100,
+                }),
+                // Heap 1: non-empty (must never be reclaimed even if old).
+                Some(Heap {
+                    heap: 2u8,
+                    free: free_busy,
+                    size: SMALL_CARD_HEAP,
+                    last_used_frame: 10,
+                }),
+            ],
+            creation: HeapCreation::Ready(0),
+        };
+        // Before IDLE_SPARE_FRAMES (179 frames elapsed): kept so boundary spares do not thrash.
+        assert!(pool.reclaim_idle_empty(100 + IDLE_SPARE_FRAMES - 1, IDLE_SPARE_FRAMES).is_empty());
+        // If taken and returned at frame 250, the idle timer restarts from 250.
+        assert_eq!(
+            pool.request_at(STEP, 250, unexpected_clock),
+            Some(HeapRequest::Existing(1, 0, 0))
+        );
+        let h0 = pool.heaps[0].as_mut().unwrap();
+        h0.free.give_back(0, STEP);
+        h0.last_used_frame = 250;
+        assert!(pool.reclaim_idle_empty(280, IDLE_SPARE_FRAMES).is_empty());
+        // Once untouched for IDLE_SPARE_FRAMES (frame 430), only the empty cold spare is reclaimed.
+        let reclaimed = pool.reclaim_idle_empty(250 + IDLE_SPARE_FRAMES, IDLE_SPARE_FRAMES);
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].heap, 1);
+        assert!(pool.heaps[0].is_none());
+        assert!(pool.heaps[1].is_some());
     }
 }
