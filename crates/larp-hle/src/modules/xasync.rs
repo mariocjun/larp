@@ -10,6 +10,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -64,15 +65,41 @@ impl Mode {
     }
 }
 
+thread_local! {
+    /// Address of the [`AsyncBlock`] whose completion routine is currently
+    /// executing on this thread (0 when outside a completion routine).
+    static RUNNING_COMPLETION: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CompletionScope(usize);
+
+impl CompletionScope {
+    fn enter(block_addr: usize) -> Self {
+        Self(RUNNING_COMPLETION.with(|c| c.replace(block_addr)))
+    }
+}
+
+impl Drop for CompletionScope {
+    fn drop(&mut self) {
+        RUNNING_COMPLETION.with(|c| c.set(self.0));
+    }
+}
+
+fn in_running_completion(block: *mut AsyncBlock) -> bool {
+    RUNNING_COMPLETION.with(|c| c.get() == block as usize)
+}
+
 /// A queued callback (either a task-queue callback or an async completion routine).
-#[derive(Clone, Copy)]
 enum TaskCallback {
     Queue(Callback),
-    Completion(CompletionRoutine),
+    Completion {
+        routine: CompletionRoutine,
+        call: Arc<Call>,
+        finish_before_run: bool,
+    },
 }
 
 /// A title callback and its context (addresses, so tasks can cross threads).
-#[derive(Clone, Copy)]
 struct Task {
     context: usize,
     callback: TaskCallback,
@@ -86,17 +113,35 @@ impl Task {
         }
     }
 
-    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+    fn completion(
+        block: *mut AsyncBlock,
+        routine: CompletionRoutine,
+        call: Arc<Call>,
+        finish_before_run: bool,
+    ) -> Task {
         Task {
             context: block as usize,
-            callback: TaskCallback::Completion(routine),
+            callback: TaskCallback::Completion {
+                routine,
+                call,
+                finish_before_run,
+            },
         }
     }
 
     fn run(self, canceled: bool) {
         match self.callback {
             TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
-            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+            TaskCallback::Completion {
+                routine,
+                call,
+                finish_before_run,
+            } => {
+                let block = self.context as *mut AsyncBlock;
+                call.publish(block, finish_before_run);
+                let _scope = CompletionScope::enter(self.context);
+                routine(block);
+            }
         }
     }
 }
@@ -797,7 +842,11 @@ const OP_CLEANUP: u32 = 4;
 #[derive(Default)]
 struct CallState {
     completing: bool,
+    releasing: bool,
+    words_published: bool,
     done: bool,
+    result: HRESULT,
+    required_size: usize,
 }
 
 /// One call in flight, until its result is taken or it fails.
@@ -824,6 +873,36 @@ impl Call {
             context: self.context as *mut c_void,
         };
         (self.provider)(op, &data)
+    }
+
+    /// Publishes the terminal `(status, required_size)` words once while
+    /// `block` is still guaranteed live, and when `finish` is true removes
+    /// `block` from [`CALLS`] (if releasing) and wakes [`XAsyncGetStatus`]
+    /// waiters. Never dereferences `block` once `words_published` is set.
+    fn publish(self: &Arc<Self>, block: *mut AsyncBlock, finish: bool) {
+        let block_addr = block as usize;
+        // Lock order: `CALLS` -> `self.state` (matches `XAsyncBegin`).
+        let mut calls = lock(&CALLS);
+        let mut state = lock(&self.state);
+        if finish
+            && state.releasing
+            && calls
+                .get(&block_addr)
+                .is_some_and(|cur| Arc::ptr_eq(cur, self))
+        {
+            calls.remove(&block_addr);
+        }
+        if !state.words_published {
+            state.words_published = true;
+            let (status, size) = words(block);
+            // Pair with `Acquire` loads in `status()`, `XAsyncGetResultSize`, and `XAsyncGetResult`.
+            size.store(state.required_size, Ordering::Release);
+            status.store(state.result as u32 as usize, Ordering::Release);
+        }
+        if finish && !state.done {
+            state.done = true;
+            self.finished.notify_all();
+        }
     }
 }
 
@@ -868,11 +947,17 @@ pub fn XAsyncBegin(
         finished: Condvar::new(),
     });
     {
+        // Lock order: `CALLS` -> `existing.state` (matches `Call::publish`).
         let mut calls = lock(&CALLS);
-        if calls.contains_key(&(block as usize)) {
-            return E_INVALIDARG;
+        if let Some(existing) = calls.get(&(block as usize)) {
+            let reusable_in_callback =
+                in_running_completion(block) && lock(&existing.state).releasing;
+            if !reusable_in_callback {
+                return E_INVALIDARG;
+            }
         }
         let (status, size) = words(block);
+        // Pair with `Acquire` loads in `status()`, `XAsyncGetResultSize`, and `XAsyncGetResult`.
         status.store(E_PENDING as u32 as usize, Ordering::Release);
         size.store(0, Ordering::Release);
         calls.insert(block as usize, call.clone());
@@ -937,12 +1022,16 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
     if result == E_PENDING {
         return;
     }
+    let release_now = result < 0 || required_size == 0;
     {
         let mut state = lock(&call.state);
         if state.completing {
             return;
         }
         state.completing = true;
+        state.releasing = release_now;
+        state.result = result;
+        state.required_size = required_size;
     }
     // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
     // runs), the title may free or reuse the block and close its queue handle.
@@ -953,41 +1042,31 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         let q = routine.and_then(|_| queue((*block).queue));
         (q, routine)
     };
-    let (status, size) = words(block);
-    let release_now = result < 0 || required_size == 0;
     if release_now {
         // Run cleanup before removing `block` from `CALLS` and publishing
         // `status`: neither `CALLS` nor `call.state` is held during
         // `OP_CLEANUP`, `block` remains valid, and `XAsyncGetStatus(_, true)`
-        // keeps waiting until completion is published.
+        // keeps waiting until completion is queued or run.
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
-    {
-        // Hold `CALLS` across removal and `status.store` so no concurrent
-        // `XAsyncGetStatus(block, true)` can miss `block` in `CALLS` while
-        // `status(block)` is still `E_PENDING`, and removal precedes
-        // `status.store` so a caller seeing the terminal status can reuse
-        // `block` immediately.
-        let mut calls = lock(&CALLS);
-        let mut state = lock(&call.state);
-        if release_now
-            && calls
-                .get(&(block as usize))
-                .is_some_and(|cur| Arc::ptr_eq(cur, &call))
-        {
-            calls.remove(&(block as usize));
-        }
-        size.store(required_size, Ordering::Release);
-        status.store(result as u32 as usize, Ordering::Release);
-        state.done = true;
-        call.finished.notify_all();
-    }
     if let Some(routine) = routine {
-        let task = Task::completion(block, routine);
-        match completion_queue {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+        let block_addr = block as usize;
+        let submitted = match completion_queue {
+            Some(queue) => {
+                let is_async = queue.ports[COMPLETION as usize].mode != Mode::Immediate;
+                let task = Task::completion(block, routine, Arc::clone(&call), is_async);
+                (queue.submit(COMPLETION, 0, task) == S_OK).then_some(())
+            }
+            None => None,
+        };
+        if submitted.is_none() {
+            // Missing or terminated queue: run the completion routine inline
+            // before removing `block` from `CALLS` and waking external waiters.
+            Task::completion(block, routine, Arc::clone(&call), false).run(true);
         }
+        call.publish(block_addr as *mut AsyncBlock, true);
+    } else {
+        call.publish(block, true);
     }
 }
 
@@ -997,7 +1076,14 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     }
     if wait && let Some(call) = call(block) {
         let state = lock(&call.state);
-        drop(call.finished.wait_while(state, |s| !s.done));
+        if in_running_completion(block) && state.completing {
+            return state.result;
+        }
+        let state = call
+            .finished
+            .wait_while(state, |s| !s.done)
+            .unwrap_or_else(|e| e.into_inner());
+        return state.result;
     }
     status(block)
 }
@@ -2441,5 +2527,189 @@ mod tests {
         XAsyncComplete(&mut *block, S_OK, 0);
         assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn get_status_waits_for_immediate_completion_and_reentrant_reuse() {
+        struct ImmediateCtx {
+            entered_tx: std::sync::mpsc::SyncSender<()>,
+            release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+            callback_finished: AtomicBool,
+            reentrant_hr: AtomicUsize,
+            reuse_second_begin_hr: AtomicUsize,
+            reuse_mode: bool,
+        }
+
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        extern "system" fn on_complete(block: *mut AsyncBlock) {
+            // SAFETY: `block` and its `context` remain valid throughout this test.
+            let ctx = unsafe { &*(*block).context.cast::<ImmediateCtx>() };
+            let self_hr = XAsyncGetStatus(block, true);
+            ctx.reentrant_hr
+                .store(self_hr as u32 as usize, Ordering::Release);
+            ctx.entered_tx.send(()).unwrap();
+            lock(&ctx.release_rx)
+                .recv_timeout(Duration::from_secs(2))
+                .expect("timed out waiting to release immediate completion callback");
+            if ctx.reuse_mode {
+                unsafe { (*block).callback = None };
+                let begin_hr = XAsyncBegin(
+                    block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(noop_provider),
+                );
+                ctx.reuse_second_begin_hr
+                    .store(begin_hr as u32 as usize, Ordering::Release);
+            }
+            ctx.callback_finished.store(true, Ordering::Release);
+        }
+
+        let mut q: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+
+        for reuse_mode in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let ctx = ImmediateCtx {
+                entered_tx,
+                release_rx: Mutex::new(release_rx),
+                callback_finished: AtomicBool::new(false),
+                reentrant_hr: AtomicUsize::new(E_PENDING as u32 as usize),
+                reuse_second_begin_hr: AtomicUsize::new(E_ABORT as u32 as usize),
+                reuse_mode,
+            };
+            let mut block = Box::new(AsyncBlock {
+                queue: q,
+                context: (&raw const ctx).cast_mut().cast(),
+                callback: Some(on_complete),
+                internal: [0; 4],
+            });
+            assert_eq!(
+                XAsyncBegin(
+                    &mut *block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(noop_provider),
+                ),
+                S_OK
+            );
+
+            let block_addr = (&mut *block as *mut AsyncBlock) as usize;
+            let ctx_addr = (&raw const ctx) as usize;
+            let completer = std::thread::spawn(move || {
+                XAsyncComplete(block_addr as *mut AsyncBlock, S_OK, 0);
+            });
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("immediate completion callback did not enter");
+
+            let (about_tx, about_rx) = std::sync::mpsc::sync_channel(1);
+            let (waiter_tx, waiter_rx) = std::sync::mpsc::sync_channel(1);
+            let waiter = std::thread::spawn(move || {
+                about_tx.send(()).unwrap();
+                let hr = XAsyncGetStatus(block_addr as *mut AsyncBlock, true);
+                // SAFETY: `ctx` lives on the stack until `waiter.join()`.
+                let finished = unsafe { &*(ctx_addr as *const ImmediateCtx) }
+                    .callback_finished
+                    .load(Ordering::Acquire);
+                waiter_tx.send((hr, finished)).unwrap();
+            });
+
+            about_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiter thread did not start");
+            let early = waiter_rx.recv_timeout(Duration::from_millis(25));
+            release_tx.send(()).unwrap();
+
+            let (waiter_hr, saw_finished) = match early {
+                Ok(res) => res,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => waiter_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("waiter deadlocked after immediate callback returned"),
+                Err(e) => panic!("waiter channel disconnected: {e}"),
+            };
+
+            completer.join().unwrap();
+            waiter.join().unwrap();
+
+            assert_eq!(
+                ctx.reentrant_hr.load(Ordering::Acquire) as u32 as i32,
+                S_OK,
+                "re-entrant XAsyncGetStatus(wait=true) inside callback must return S_OK"
+            );
+            assert!(
+                saw_finished,
+                "XAsyncGetStatus(wait=true) returned while Immediate completion callback was still running (reuse_mode={reuse_mode})"
+            );
+            assert_eq!(
+                waiter_hr, S_OK,
+                "waiter on the first call must observe S_OK even if callback reuses block (reuse_mode={reuse_mode})"
+            );
+            if reuse_mode {
+                assert_eq!(
+                    ctx.reuse_second_begin_hr.load(Ordering::Acquire) as u32 as i32,
+                    S_OK,
+                    "completion callback must be able to reuse block with XAsyncBegin"
+                );
+                assert_eq!(XAsyncGetStatus(&mut *block, false), E_PENDING);
+                XAsyncComplete(&mut *block, S_OK, 0);
+                assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+            }
+        }
+
+        XTaskQueueCloseHandle(q);
+
+        // Concurrent manual completion queue: once `XAsyncGetStatus(_, true)`
+        // returns, the completion task must already be queued for zero-timeout
+        // `XTaskQueueDispatch(q_manual, COMPLETION, 0)`.
+        extern "system" fn count_complete(block: *mut AsyncBlock) {
+            // SAFETY: `context` points to `manual_hits` for each round.
+            let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let q_manual = manual_queue();
+        for round in 0..64 {
+            let manual_hits = AtomicUsize::new(0);
+            let mut block = Box::new(AsyncBlock {
+                queue: q_manual,
+                context: (&raw const manual_hits).cast_mut().cast(),
+                callback: Some(count_complete),
+                internal: [0; 4],
+            });
+            assert_eq!(
+                XAsyncBegin(
+                    &mut *block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(noop_provider),
+                ),
+                S_OK
+            );
+            let block_addr = (&mut *block as *mut AsyncBlock) as usize;
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let completer = std::thread::spawn(move || {
+                b1.wait();
+                XAsyncComplete(block_addr as *mut AsyncBlock, S_OK, 0);
+            });
+            barrier.wait();
+            assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+            assert!(
+                XTaskQueueDispatch(q_manual, COMPLETION, 0),
+                "round {round}: completion callback was not queued yet when XAsyncGetStatus(wait=true) returned"
+            );
+            assert_eq!(manual_hits.load(Ordering::SeqCst), 1);
+            completer.join().unwrap();
+        }
+        XTaskQueueCloseHandle(q_manual);
     }
 }
