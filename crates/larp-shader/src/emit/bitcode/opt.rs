@@ -497,15 +497,395 @@ fn opposite(p: u8) -> u8 {
     }
 }
 
+/// Exact order-theory relation lattice for a canonical operand pair `(lo, hi)`
+/// with `lo <= hi`:
+/// - `float` (4 bits): subset of `{OEQ=1, OGT=2, OLT=4, UNO=8}` (exact IEEE-754
+///   comparison algebra, preserving NaN unorderedness).
+/// - `signed` (3 bits): subset of `{SLT=1, EQ=2, SGT=4}`.
+/// - `unsigned` (3 bits): subset of `{ULT=1, EQ=2, UGT=4}`.
+/// The `EQ` bit (bit 1) is synchronized between `signed` and `unsigned` while
+/// never conflating signed and unsigned orderings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RelMask {
+    float: u8,
+    signed: u8,
+    unsigned: u8,
+}
+
+#[derive(Clone, Copy)]
+enum CmpDomain {
+    Float(u8),
+    IntBoth(u8),
+    IntSigned(u8),
+    IntUnsigned(u8),
+}
+
+impl RelMask {
+    pub(super) const TOP: Self = Self {
+        float: 0b1111,
+        signed: 0b111,
+        unsigned: 0b111,
+    };
+
+    #[inline]
+    pub(super) fn canonical_pair(a: V, b: V) -> ((V, V), bool) {
+        if b < a { ((b, a), true) } else { ((a, b), false) }
+    }
+
+    #[inline]
+    const fn swap_float(p: u8) -> u8 {
+        (p & 0b1001) | ((p & 0b0010) << 1) | ((p & 0b0100) >> 1)
+    }
+
+    #[inline]
+    fn decode(p: u8, swapped: bool) -> Option<CmpDomain> {
+        match p {
+            0..=15 => Some(CmpDomain::Float(if swapped { Self::swap_float(p) } else { p })),
+            pred::EQ => Some(CmpDomain::IntBoth(0b010)),
+            pred::NE => Some(CmpDomain::IntBoth(0b101)),
+            pred::IUGT => Some(CmpDomain::IntUnsigned(if swapped { 0b001 } else { 0b100 })),
+            pred::IUGE => Some(CmpDomain::IntUnsigned(if swapped { 0b011 } else { 0b110 })),
+            pred::IULT => Some(CmpDomain::IntUnsigned(if swapped { 0b100 } else { 0b001 })),
+            pred::IULE => Some(CmpDomain::IntUnsigned(if swapped { 0b110 } else { 0b011 })),
+            pred::SGT => Some(CmpDomain::IntSigned(if swapped { 0b001 } else { 0b100 })),
+            pred::SGE => Some(CmpDomain::IntSigned(if swapped { 0b011 } else { 0b110 })),
+            pred::SLT => Some(CmpDomain::IntSigned(if swapped { 0b100 } else { 0b001 })),
+            pred::SLE => Some(CmpDomain::IntSigned(if swapped { 0b110 } else { 0b011 })),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn sync_eq(src: u8, dst: &mut u8) {
+        if src & 0b010 == 0 {
+            *dst &= !0b010;
+        } else if src == 0b010 {
+            *dst &= 0b010;
+        }
+    }
+
+    /// Intersects `self` with `(p, swapped) == holds`.
+    pub(super) fn refine(&mut self, p: u8, swapped: bool, holds: bool) {
+        let Some(dom) = Self::decode(p, swapped) else {
+            return;
+        };
+        match dom {
+            CmpDomain::Float(m) => {
+                self.float &= if holds { m } else { 0b1111 ^ m };
+            }
+            CmpDomain::IntBoth(m) => {
+                let eff = if holds { m } else { 0b111 ^ m };
+                self.signed &= eff;
+                self.unsigned &= eff;
+            }
+            CmpDomain::IntSigned(m) => {
+                let eff = if holds { m } else { 0b111 ^ m };
+                self.signed &= eff;
+                Self::sync_eq(self.signed, &mut self.unsigned);
+            }
+            CmpDomain::IntUnsigned(m) => {
+                let eff = if holds { m } else { 0b111 ^ m };
+                self.unsigned &= eff;
+                Self::sync_eq(self.unsigned, &mut self.signed);
+            }
+        }
+    }
+
+    /// Evaluates `(p, swapped)` under `self`: `Some(true)` if every allowed
+    /// relation satisfies `p`, `Some(false)` if none does, `None` otherwise
+    /// (including contradictory empty masks on unreachable paths).
+    pub(super) fn eval(self, p: u8, swapped: bool) -> Option<bool> {
+        let dom = Self::decode(p, swapped)?;
+        let (have, want) = match dom {
+            CmpDomain::Float(q) => (self.float, q),
+            CmpDomain::IntBoth(q) | CmpDomain::IntSigned(q) => (self.signed, q),
+            CmpDomain::IntUnsigned(q) => (self.unsigned, q),
+        };
+        if have == 0 {
+            return None;
+        }
+        if (have & want) == have {
+            Some(true)
+        } else if (have & want) == 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// Exact integer value-range interval for one SSA value of bit width `bits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IntRange {
+    bits: u32,
+    u_lo: u64,
+    u_hi: u64,
+    s_lo: i64,
+    s_hi: i64,
+    empty: bool,
+}
+
+impl IntRange {
+    fn full(bits: u32) -> Self {
+        let u_max = mask(bits);
+        let (s_min, s_max) = if bits == 64 {
+            (i64::MIN, i64::MAX)
+        } else {
+            (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+        };
+        Self {
+            bits,
+            u_lo: 0,
+            u_hi: u_max,
+            s_lo: s_min,
+            s_hi: s_max,
+            empty: false,
+        }
+    }
+
+    fn sync(&mut self) {
+        if self.u_lo > self.u_hi || self.s_lo > self.s_hi {
+            self.empty = true;
+            return;
+        }
+        let s_max = if self.bits == 64 { i64::MAX } else { (1i64 << (self.bits - 1)) - 1 };
+        if self.s_lo >= 0 {
+            self.u_lo = self.u_lo.max(self.s_lo as u64);
+            self.u_hi = self.u_hi.min(self.s_hi as u64);
+        }
+        if self.u_hi <= s_max as u64 {
+            self.s_lo = self.s_lo.max(self.u_lo as i64);
+            self.s_hi = self.s_hi.min(self.u_hi as i64);
+        }
+        if self.u_lo > self.u_hi || self.s_lo > self.s_hi {
+            self.empty = true;
+        }
+    }
+
+    /// Refines range by `x <pred> k == holds` where `k` is masked to `self.bits`.
+    fn refine(&mut self, p: u8, k: u64, holds: bool) {
+        if self.empty {
+            return;
+        }
+        let eff = if holds { p } else { opposite(p) };
+        let ku = k & mask(self.bits);
+        let ks = signed(self.bits, ku);
+        let u_max = mask(self.bits);
+        let (s_min, s_max) = if self.bits == 64 {
+            (i64::MIN, i64::MAX)
+        } else {
+            (-(1i64 << (self.bits - 1)), (1i64 << (self.bits - 1)) - 1)
+        };
+        match eff {
+            pred::EQ => {
+                self.u_lo = self.u_lo.max(ku);
+                self.u_hi = self.u_hi.min(ku);
+                self.s_lo = self.s_lo.max(ks);
+                self.s_hi = self.s_hi.min(ks);
+            }
+            pred::NE => {
+                if self.u_lo == ku {
+                    if ku == u_max { self.empty = true; } else { self.u_lo = ku + 1; }
+                }
+                if self.u_hi == ku {
+                    if ku == 0 { self.empty = true; } else { self.u_hi = ku - 1; }
+                }
+                if self.s_lo == ks {
+                    if ks == s_max { self.empty = true; } else { self.s_lo = ks + 1; }
+                }
+                if self.s_hi == ks {
+                    if ks == s_min { self.empty = true; } else { self.s_hi = ks - 1; }
+                }
+            }
+            pred::IULT => {
+                if ku == 0 { self.empty = true; } else { self.u_hi = self.u_hi.min(ku - 1); }
+            }
+            pred::IULE => {
+                self.u_hi = self.u_hi.min(ku);
+            }
+            pred::IUGT => {
+                if ku == u_max { self.empty = true; } else { self.u_lo = self.u_lo.max(ku + 1); }
+            }
+            pred::IUGE => {
+                self.u_lo = self.u_lo.max(ku);
+            }
+            pred::SLT => {
+                if ks == s_min { self.empty = true; } else { self.s_hi = self.s_hi.min(ks - 1); }
+            }
+            pred::SLE => {
+                self.s_hi = self.s_hi.min(ks);
+            }
+            pred::SGT => {
+                if ks == s_max { self.empty = true; } else { self.s_lo = self.s_lo.max(ks + 1); }
+            }
+            pred::SGE => {
+                self.s_lo = self.s_lo.max(ks);
+            }
+            _ => return,
+        }
+        if !self.empty {
+            self.sync();
+        }
+    }
+
+    /// Evaluates `x <pred> k` against this range.
+    fn eval(&self, p: u8, k: u64) -> Option<bool> {
+        if self.empty {
+            return None;
+        }
+        let ku = k & mask(self.bits);
+        let ks = signed(self.bits, ku);
+        match p {
+            pred::EQ => {
+                if ku < self.u_lo || ku > self.u_hi || ks < self.s_lo || ks > self.s_hi {
+                    Some(false)
+                } else if self.u_lo == ku && self.u_hi == ku {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            pred::NE => self.eval(pred::EQ, ku).map(|b| !b),
+            pred::IULT => {
+                if self.u_hi < ku { Some(true) } else if self.u_lo >= ku { Some(false) } else { None }
+            }
+            pred::IULE => {
+                if self.u_hi <= ku { Some(true) } else if self.u_lo > ku { Some(false) } else { None }
+            }
+            pred::IUGT => self.eval(pred::IULE, ku).map(|b| !b),
+            pred::IUGE => self.eval(pred::IULT, ku).map(|b| !b),
+            pred::SLT => {
+                if self.s_hi < ks { Some(true) } else if self.s_lo >= ks { Some(false) } else { None }
+            }
+            pred::SLE => {
+                if self.s_hi <= ks { Some(true) } else if self.s_lo > ks { Some(false) } else { None }
+            }
+            pred::SGT => self.eval(pred::SLE, ku).map(|b| !b),
+            pred::SGE => self.eval(pred::SLT, ku).map(|b| !b),
+            _ => None,
+        }
+    }
+}
+
+/// Exact IEEE-754 f32 interval + NaN reachability for one SSA float value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FloatRange {
+    may_nan: bool,
+    finite_empty: bool,
+    lo: f32,
+    lo_open: bool,
+    hi: f32,
+    hi_open: bool,
+}
+
+impl FloatRange {
+    const FULL: Self = Self {
+        may_nan: true,
+        finite_empty: false,
+        lo: f32::NEG_INFINITY,
+        lo_open: false,
+        hi: f32::INFINITY,
+        hi_open: false,
+    };
+
+    fn tighten_lo(&mut self, v: f32, open: bool) {
+        if v > self.lo {
+            self.lo = v;
+            self.lo_open = open;
+        } else if v == self.lo {
+            self.lo_open |= open;
+        }
+        if self.lo > self.hi || (self.lo == self.hi && (self.lo_open || self.hi_open)) {
+            self.finite_empty = true;
+        }
+    }
+
+    fn tighten_hi(&mut self, v: f32, open: bool) {
+        if v < self.hi {
+            self.hi = v;
+            self.hi_open = open;
+        } else if v == self.hi {
+            self.hi_open |= open;
+        }
+        if self.lo > self.hi || (self.lo == self.hi && (self.lo_open || self.hi_open)) {
+            self.finite_empty = true;
+        }
+    }
+
+    /// Refines range by `x <p> kf == holds` for non-NaN `kf`.
+    fn refine(&mut self, p: u8, kf: f32, holds: bool) {
+        if p > 15 || kf.is_nan() {
+            return;
+        }
+        let k = if kf == 0.0 { 0.0 } else { kf };
+        let m = if holds { p } else { 0b1111 ^ p };
+        if m & 0b1000 == 0 {
+            self.may_nan = false;
+        }
+        let ord = m & 0b0111;
+        if ord == 0 {
+            self.finite_empty = true;
+            return;
+        }
+        if !self.finite_empty {
+            if ord & 0b0100 == 0 {
+                // OLT impossible -> finite x >= k (strict if OEQ also impossible).
+                self.tighten_lo(k, ord & 0b0001 == 0);
+            }
+            if ord & 0b0010 == 0 {
+                // OGT impossible -> finite x <= k (strict if OEQ also impossible).
+                self.tighten_hi(k, ord & 0b0001 == 0);
+            }
+        }
+    }
+
+    /// Evaluates `x <q> kf` for non-NaN `kf`.
+    fn eval(&self, q: u8, kf: f32) -> Option<bool> {
+        if q > 15 || kf.is_nan() {
+            return None;
+        }
+        let k = if kf == 0.0 { 0.0 } else { kf };
+        let mut possible = if self.may_nan { 0b1000u8 } else { 0u8 };
+        if !self.finite_empty {
+            if self.lo < k {
+                possible |= 0b0100; // OLT possible
+            }
+            let ge_lo = self.lo < k || (self.lo == k && !self.lo_open);
+            let le_hi = k < self.hi || (k == self.hi && !self.hi_open);
+            if ge_lo && le_hi {
+                possible |= 0b0001; // OEQ possible
+            }
+            if k < self.hi {
+                possible |= 0b0010; // OGT possible
+            }
+        }
+        if possible == 0 {
+            return None;
+        }
+        if (possible & q) == possible {
+            Some(true)
+        } else if (possible & q) == 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// What holds in the block being walked: values that are a known bit there
-/// (direct-indexed by instruction ID: `0 = unknown, 1 = false, 2 = true`), and
-/// comparisons (by their operands) with a known outcome, backed by flat undo
-/// stacks to avoid per-block heap allocations during the dominator-tree walk.
+/// (direct-indexed by instruction ID: `0 = unknown, 1 = false, 2 = true`),
+/// pairwise comparison relation lattices `(lo, hi) -> RelMask`, and per-value
+/// constant-bound intervals (`int_ranges` / `float_ranges`), backed by undo
+/// stacks for the dominator-tree walk.
 struct Facts {
     bits: Vec<u8>,
     bits_undo: Vec<u32>,
-    compares: FxHashMap<(u8, V, V), bool>,
-    compares_undo: Vec<(u8, V, V)>,
+    compares: FxHashMap<(V, V), RelMask>,
+    compares_undo: Vec<((V, V), Option<RelMask>)>,
+    int_ranges: FxHashMap<V, IntRange>,
+    int_ranges_undo: Vec<(V, Option<IntRange>)>,
+    float_ranges: FxHashMap<V, FloatRange>,
+    float_ranges_undo: Vec<(V, Option<FloatRange>)>,
 }
 
 impl Facts {
@@ -515,6 +895,10 @@ impl Facts {
             bits_undo: Vec::new(),
             compares: FxHashMap::default(),
             compares_undo: Vec::new(),
+            int_ranges: FxHashMap::default(),
+            int_ranges_undo: Vec::new(),
+            float_ranges: FxHashMap::default(),
+            float_ranges_undo: Vec::new(),
         }
     }
 }
@@ -902,24 +1286,122 @@ impl Module {
                     (true, true) => {}
                 }
             }
-            // The comparison itself and its opposite, both canonicalised so
-            // flipped operands (`b > a` vs `a < b`) hit the same entry.
+            // Refine the exact pairwise comparison lattice `(lo, hi) -> RelMask`
+            // and, when one operand is a constant, the per-value interval bound.
             Op::Cmp(p, a, b) => {
                 let (a, b) = (resolve(repl, a), resolve(repl, b));
-                for (key, val) in [
-                    (canonical_cmp(p, a, b), holds),
-                    (canonical_cmp(opposite(p), a, b), !holds),
-                ] {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        facts.compares.entry(key)
+                let (pair, swapped) = RelMask::canonical_pair(a, b);
+                let prev = facts.compares.get(&pair).copied();
+                let mut next = prev.unwrap_or(RelMask::TOP);
+                next.refine(p, swapped, holds);
+                if prev != Some(next) {
+                    facts.compares_undo.push((pair, prev));
+                    facts.compares.insert(pair, next);
+                }
+                if p <= 15 {
+                    let oriented = match (self.float_k(a), self.float_k(b)) {
+                        (None, Some(kf)) => Some((a, p, kf)),
+                        (Some(kf), None) => Some((b, RelMask::swap_float(p), kf)),
+                        _ => None,
+                    };
+                    if let Some((var, fp, kf)) = oriented
+                        && !kf.is_nan()
                     {
-                        e.insert(val);
-                        facts.compares_undo.push(key);
+                        let prev_r = facts.float_ranges.get(&var).copied();
+                        let mut next_r = prev_r.unwrap_or(FloatRange::FULL);
+                        next_r.refine(fp, kf, holds);
+                        if prev_r != Some(next_r) {
+                            facts.float_ranges_undo.push((var, prev_r));
+                            facts.float_ranges.insert(var, next_r);
+                        }
+                    }
+                } else {
+                    let swap_int = |q: u8| match q {
+                        pred::IUGT => pred::IULT,
+                        pred::IULT => pred::IUGT,
+                        pred::IUGE => pred::IULE,
+                        pred::IULE => pred::IUGE,
+                        pred::SGT => pred::SLT,
+                        pred::SLT => pred::SGT,
+                        pred::SGE => pred::SLE,
+                        pred::SLE => pred::SGE,
+                        _ => q,
+                    };
+                    let oriented = match (self.int_k(a), self.int_k(b)) {
+                        (None, Some((bits, k))) => Some((a, p, bits, k)),
+                        (Some((bits, k)), None) => Some((b, swap_int(p), bits, k)),
+                        _ => None,
+                    };
+                    if let Some((var, ip, bits, k)) = oriented
+                        && bits > 0
+                        && bits <= 64
+                    {
+                        let prev_r = facts.int_ranges.get(&var).copied();
+                        let base = match prev_r {
+                            Some(r) if r.bits == bits => r,
+                            None => IntRange::full(bits),
+                            _ => return,
+                        };
+                        let mut next_r = base;
+                        next_r.refine(ip, k, holds);
+                        if prev_r != Some(next_r) {
+                            facts.int_ranges_undo.push((var, prev_r));
+                            facts.int_ranges.insert(var, next_r);
+                        }
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    fn eval_cmp_facts(&self, facts: &Facts, p: u8, x: V, y: V) -> Option<bool> {
+        if !facts.compares.is_empty() {
+            let (pair, swapped) = RelMask::canonical_pair(x, y);
+            if let Some(&rel) = facts.compares.get(&pair)
+                && let Some(holds) = rel.eval(p, swapped)
+            {
+                return Some(holds);
+            }
+        }
+        if p <= 15 {
+            if !facts.float_ranges.is_empty() {
+                let oriented = match (self.float_k(x), self.float_k(y)) {
+                    (None, Some(kf)) => Some((x, p, kf)),
+                    (Some(kf), None) => Some((y, RelMask::swap_float(p), kf)),
+                    _ => None,
+                };
+                if let Some((var, fp, kf)) = oriented
+                    && let Some(r) = facts.float_ranges.get(&var)
+                {
+                    return r.eval(fp, kf);
+                }
+            }
+        } else if !facts.int_ranges.is_empty() {
+            let swap_int = |q: u8| match q {
+                pred::IUGT => pred::IULT,
+                pred::IULT => pred::IUGT,
+                pred::IUGE => pred::IULE,
+                pred::IULE => pred::IUGE,
+                pred::SGT => pred::SLT,
+                pred::SLT => pred::SGT,
+                pred::SGE => pred::SLE,
+                pred::SLE => pred::SGE,
+                _ => q,
+            };
+            let oriented = match (self.int_k(x), self.int_k(y)) {
+                (None, Some((bits, k))) => Some((x, p, bits, k)),
+                (Some((bits, k)), None) => Some((y, swap_int(p), bits, k)),
+                _ => None,
+            };
+            if let Some((var, ip, bits, k)) = oriented
+                && let Some(r) = facts.int_ranges.get(&var)
+                && r.bits == bits
+            {
+                return r.eval(ip, k);
+            }
+        }
+        None
     }
 
     fn int_bits(&self, ty: Ty) -> Option<u32> {
@@ -2895,13 +3377,13 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, raw_mark, bits_mark, cmp_mark, alt_mark) => {
+                Step::Leave(known_mark, raw_mark, bits_mark, cmp_mark, int_r_mark, flt_r_mark, alt_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
@@ -2921,8 +3403,23 @@ impl Module {
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
                     }
-                    for k in facts.compares_undo.drain(cmp_mark..) {
-                        facts.compares.remove(&k);
+                    for (k, prev) in facts.compares_undo.drain(cmp_mark..).rev() {
+                        match prev {
+                            Some(v) => { facts.compares.insert(k, v); }
+                            None => { facts.compares.remove(&k); }
+                        }
+                    }
+                    for (k, prev) in facts.int_ranges_undo.drain(int_r_mark..).rev() {
+                        match prev {
+                            Some(v) => { facts.int_ranges.insert(k, v); }
+                            None => { facts.int_ranges.remove(&k); }
+                        }
+                    }
+                    for (k, prev) in facts.float_ranges_undo.drain(flt_r_mark..).rev() {
+                        match prev {
+                            Some(v) => { facts.float_ranges.insert(k, v); }
+                            None => { facts.float_ranges.remove(&k); }
+                        }
                     }
                     continue;
                 }
@@ -2931,6 +3428,8 @@ impl Module {
             let raw_mark = known_raw_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let int_r_mark = facts.int_ranges_undo.len();
+            let flt_r_mark = facts.float_ranges_undo.len();
             let alt_mark = alt_known_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
@@ -3014,9 +3513,8 @@ impl Module {
                     changed |= bit != v;
                     bit
                 });
-                if !facts.compares.is_empty()
-                    && let Op::Cmp(p, x, y) = self.insts[i as usize].op
-                    && let Some(&holds) = facts.compares.get(&canonical_cmp(p, x, y))
+                if let Op::Cmp(p, x, y) = self.insts[i as usize].op
+                    && let Some(holds) = self.eval_cmp_facts(&facts, p, x, y)
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
@@ -3153,7 +3651,7 @@ impl Module {
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
             steps.push(Step::Leave(
-                known_mark, raw_mark, bits_mark, cmp_mark, alt_mark,
+                known_mark, raw_mark, bits_mark, cmp_mark, int_r_mark, flt_r_mark, alt_mark,
             ));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
@@ -10764,5 +11262,143 @@ mod tests {
         // Invariant in the inner loop only: in its preheader, inside the outer.
         assert!(in_block(&k.m, ph, by_i));
         k.m.write();
+    }
+    #[test]
+    fn rel_mask_and_interval_ranges_are_exhaustively_sound_for_ieee754_and_integers() {
+        let eval_f = |p: u8, a: f32, b: f32| -> bool {
+            let uno = a.is_nan() || b.is_nan();
+            let bit = if uno {
+                0b1000
+            } else if a == b {
+                0b0001
+            } else if a > b {
+                0b0010
+            } else {
+                0b0100
+            };
+            (p & bit) != 0
+        };
+        let fvals = [f32::NAN, f32::NEG_INFINITY, -2.0, -0.5, -0.0, 0.0, 0.5, 1.0, 2.0, f32::INFINITY];
+        let fconsts = [f32::NEG_INFINITY, -2.0, -1.0, -0.0, 0.0, 0.5, 1.0, 2.0, f32::INFINITY];
+
+        // 1. Pairwise float RelMask exhaustive check across all 16x16 predicates and all pairs.
+        for p1 in 0..=15u8 {
+            for h1 in [false, true] {
+                for sw1 in [false, true] {
+                    let mut r = RelMask::TOP;
+                    r.refine(p1, sw1, h1);
+                    for p2 in 0..=15u8 {
+                        for sw2 in [false, true] {
+                            if let Some(got) = r.eval(p2, sw2) {
+                                for &x in &fvals {
+                                    for &y in &fvals {
+                                        let lhs1 = if sw1 { y } else { x };
+                                        let rhs1 = if sw1 { x } else { y };
+                                        if eval_f(p1, lhs1, rhs1) == h1 {
+                                            let lhs2 = if sw2 { y } else { x };
+                                            let rhs2 = if sw2 { x } else { y };
+                                            assert_eq!(
+                                                eval_f(p2, lhs2, rhs2),
+                                                got,
+                                                "RelMask float unsound: p1={p1} sw1={sw1} h1={h1} => p2={p2} sw2={sw2} got={got} on ({x},{y})"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. FloatRange cross-constant exhaustive check (including NaN and -0.0/+0.0).
+        for p1 in 0..=15u8 {
+            for h1 in [false, true] {
+                for &k1 in &fconsts {
+                    let mut r = FloatRange::FULL;
+                    r.refine(p1, k1, h1);
+                    for p2 in 0..=15u8 {
+                        for &k2 in &fconsts {
+                            if let Some(got) = r.eval(p2, k2) {
+                                for &x in &fvals {
+                                    if eval_f(p1, x, k1) == h1 {
+                                        assert_eq!(
+                                            eval_f(p2, x, k2),
+                                            got,
+                                            "FloatRange unsound: x p1({p1}) {k1} == {h1} => x p2({p2}) {k2} == {got} on x={x}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Pairwise & cross-constant integer exhaustive check over full i8/u8 domain (0..=255).
+        let ipreds = [
+            pred::EQ, pred::NE, pred::IUGT, pred::IUGE, pred::IULT, pred::IULE,
+            pred::SGT, pred::SGE, pred::SLT, pred::SLE,
+        ];
+        let eval_i8 = |p: u8, a: u8, b: u8| -> bool {
+            match p {
+                pred::EQ => a == b,
+                pred::NE => a != b,
+                pred::IUGT => a > b,
+                pred::IUGE => a >= b,
+                pred::IULT => a < b,
+                pred::IULE => a <= b,
+                pred::SGT => (a as i8) > (b as i8),
+                pred::SGE => (a as i8) >= (b as i8),
+                pred::SLT => (a as i8) < (b as i8),
+                pred::SLE => (a as i8) <= (b as i8),
+                _ => unreachable!(),
+            }
+        };
+        let ivals = [0u8, 1, 2, 126, 127, 128, 129, 254, 255];
+        for &p1 in &ipreds {
+            for h1 in [false, true] {
+                for sw1 in [false, true] {
+                    let mut r = RelMask::TOP;
+                    r.refine(p1, sw1, h1);
+                    for &p2 in &ipreds {
+                        for sw2 in [false, true] {
+                            if let Some(got) = r.eval(p2, sw2) {
+                                for &x in &ivals {
+                                    for &y in &ivals {
+                                        let (l1, r1) = if sw1 { (y, x) } else { (x, y) };
+                                        if eval_i8(p1, l1, r1) == h1 {
+                                            let (l2, r2) = if sw2 { (y, x) } else { (x, y) };
+                                            assert_eq!(eval_i8(p2, l2, r2), got);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &k1 in &ivals {
+                    let mut ir = IntRange::full(8);
+                    ir.refine(p1, u64::from(k1), h1);
+                    for &p2 in &ipreds {
+                        for &k2 in &ivals {
+                            if let Some(got) = ir.eval(p2, u64::from(k2)) {
+                                for x in 0..=255u8 {
+                                    if eval_i8(p1, x, k1) == h1 {
+                                        assert_eq!(
+                                            eval_i8(p2, x, k2),
+                                            got,
+                                            "IntRange unsound: x p1({p1}) {k1} == {h1} => x p2({p2}) {k2} == {got} on x={x}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
