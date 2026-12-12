@@ -3331,18 +3331,17 @@ impl ShownMeter {
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
-    /// ended after `took`: made, or at the cap. That picture's Present call was made at the
-    /// title's present, but it can reach the screen only once made: it is counted as shown
-    /// then (at the cap, when the wait gave up), not at its call. Taken at its call instead,
-    /// it looks shown right after the title's picture before it, and the title's picture
-    /// long after it, however evenly the screen shows them.
-    fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+    /// ended after `took`: made, or at the cap. `shift` is the deadline offset applied to
+    /// `Kept` (and further generated pictures), so `Generated(0)` (`since + shift`) and
+    /// `Kept` (`since + step + shift`) share one clock origin while `made_after` still records
+    /// the true GPU completion latency `took`.
+    fn anchored(&mut self, made: bool, since: Instant, took: Duration, shift: Duration) {
         if made {
             self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
         } else {
             self.capped += 1;
         }
-        self.shown(Shown::Generated(0), 0, since + took);
+        self.shown(Shown::Generated(0), 0, since + shift);
     }
 
     /// One picture shown at `now`, after `skipped` that were late and left out.
@@ -3384,6 +3383,8 @@ impl ShownMeter {
         let waits = self.made_after.len() as u32 + self.capped;
         let made = if waits == 0 {
             String::new()
+        } else if self.made_after.is_empty() {
+            format!("; all {waits} waits for the first generated picture ended at the cap")
         } else {
             format!(
                 "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
@@ -3494,7 +3495,7 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     made.since = t;
     let mut present = t;
     for _ in 0..20 {
-        made.anchored(true, present, ms(14));
+        made.anchored(true, present, ms(14), ms(14));
         made.shown(Shown::Kept, 0, present + ms(29));
         present += ms(30);
     }
@@ -3548,10 +3549,15 @@ fn pacer() {
             let most = anchor_wait_cap(p.interval, each);
             let step = p.interval / (each + 1);
             let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
-            let wait_cap = if mid_armed { most } else { most.min(step / 2) };
+            let wait_cap = most;
             if made || (!mid_armed && took >= wait_cap) {
                 p.anchor = None;
-                p.meter.anchored(made, since, took);
+                let shift = if mid_armed {
+                    took
+                } else {
+                    made_shift(took, made, step).min(most)
+                };
+                p.meter.anchored(made, since, took, shift);
                 if mid_armed {
                     if took < step / 2 {
                         // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
@@ -3570,7 +3576,7 @@ fn pacer() {
                         }
                     }
                 } else {
-                    anchor_deadlines(&mut p.waiting, since, made_shift(took, made, step).min(most));
+                    anchor_deadlines(&mut p.waiting, since, shift);
                 }
             } else {
                 // Not on the events while the midframe pacer times completions
@@ -4230,6 +4236,45 @@ mod pacing_tests {
         let deadline = midframe_safety_deadline(since, took, step);
         assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
         assert!(deadline < since + interval.mul_f32(1.5));
+    }
+
+    #[test]
+    fn shown_meter_keeps_even_pacing_origin_on_deep_gpu_queue_and_formats_all_capped() {
+        use super::{Shown, ShownMeter};
+        let t0 = Instant::now();
+        let mut meter = ShownMeter::new();
+        meter.since = t0;
+        let step = Duration::from_millis(20);
+        let took = Duration::from_millis(14); // >= step / 2 -> shift == 0, made == true
+        for i in 0..4u32 {
+            let since = t0 + step * (2 * i);
+            let shift = made_shift(took, true, step);
+            assert_eq!(shift, Duration::ZERO);
+            meter.anchored(true, since, took, shift);
+            meter.shown(Shown::Kept, 0, since + step + shift);
+        }
+        let line = meter.summary(Duration::from_millis(160)).expect("summary");
+        assert!(
+            line.contains("median into a generated one 20.0 ms, into the title's 20.0 ms"),
+            "unexpected mixed-clock skew: {line}"
+        );
+        assert!(
+            line.contains("made 14.0 ms after the title's present (median)"),
+            "lost GPU completion latency: {line}"
+        );
+
+        let mut capped = ShownMeter::new();
+        capped.since = t0;
+        for i in 0..2u32 {
+            let since = t0 + step * (2 * i);
+            capped.anchored(false, since, Duration::from_millis(19), Duration::ZERO);
+            capped.shown(Shown::Kept, 0, since + step);
+        }
+        let capped_line = capped.summary(Duration::from_millis(80)).expect("capped summary");
+        assert!(
+            capped_line.contains("all 2 waits for the first generated picture ended at the cap"),
+            "unexpected 0.0 ms median when all waits capped: {capped_line}"
+        );
     }
 }
 

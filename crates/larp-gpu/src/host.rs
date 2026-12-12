@@ -3428,15 +3428,22 @@ pub(crate) fn heap_early() {
     let up = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends_up(number) } else { Vec::new() };
     let heap = if crate::heapfeed::queued() { crate::heapfeed::take_for_send(number) } else { None };
     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len() + heap.as_ref().map_or(0, |(q, _)| q.len()));
+    let zeros = host.zeros();
     for send in &up {
+        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
         copies.push(CopyRef {
-            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            class,
             to: &send.copy.buffer,
             from: &send.upload,
             offset: send.offset,
             at: 0,
             len: send.len,
         });
+        if let Some(zeros) = zeros {
+            for (at, len) in zero_pieces(send.len, send.tail) {
+                copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
+            }
+        }
     }
     if let Some((ref queued, ref buffer)) = heap {
         for q in queued {

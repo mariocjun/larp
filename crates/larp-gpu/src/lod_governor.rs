@@ -13,8 +13,15 @@
 //!
 //! Menu, loading, and video frames (`draws < 500`) or frames while the F10
 //! overlay is open are ignored so calibration is never skewed by non-world
-//! intervals. The title's per-frame settings hook reads [`effective_for_hold`]
-//! via lock-free atomics.
+//! intervals, and the first world interval after an interruption is skipped so
+//! pause duration never leaks into the window mean. The title's per-frame
+//! settings hook reads [`effective_for_hold`] via lock-free atomics and writes
+//! `LodScale.scale` (`+0x0A15_E200`, read directly by the per-frame world LOD
+//! divider), intentionally leaving `LodScale.metres` (`+0x06B5_20B0`, set during
+//! `applying()`) anchored at the user's `object_detail_distance` cull radius so
+//! intermediate LOD draw density drops without shrinking outer building/wall
+//! streaming distance. When frame generation is off (`asked_count() == 0`), the
+//! deadband shifts to `29.0..=33.0 ms` (~30-34.5 native fps).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -31,10 +38,13 @@ const EMA_ALPHA: f32 = 0.25;
 /// entire 16-frame window.
 const CLAMP_MIN_MS: f32 = 8.0;
 const CLAMP_MAX_MS: f32 = 120.0;
-/// Upper edge of the deadband (ms): ~19.6 title fps (~39.2 shown 2x FG fps).
+/// Upper edge of the deadband with frame generation active (ms): ~19.6 title fps (~39.2 shown 2x FG fps).
 pub const HIGH_MS: f32 = 51.0;
-/// Lower edge of the deadband (ms): ~22.2 title fps (~44.4 shown 2x FG fps).
+/// Lower edge of the deadband with frame generation active (ms): ~22.2 title fps (~44.4 shown 2x FG fps).
 pub const LOW_MS: f32 = 45.0;
+/// Deadband bounds when frame generation is off (~30.3-34.5 native title fps).
+pub const HIGH_NO_FG_MS: f32 = 33.0;
+pub const LOW_NO_FG_MS: f32 = 29.0;
 /// Fast downward step when `ema_ms > HIGH_MS`.
 pub const STEP_DOWN: f32 = 0.04;
 /// Gentle upward step after [`CALM_WINDOWS_FOR_UP`] consecutive windows `< LOW_MS`.
@@ -61,6 +71,7 @@ pub struct Governor {
     mean_draws: u32,
     steps_down: u64,
     steps_up: u64,
+    interrupted: bool,
     last_logged: Option<Instant>,
 }
 
@@ -83,6 +94,7 @@ impl Governor {
             mean_draws: 0,
             steps_down: 0,
             steps_up: 0,
+            interrupted: false,
             last_logged: None,
         }
     }
@@ -94,22 +106,39 @@ impl Governor {
         self.calm_windows = 0;
     }
 
-    /// Updates the user's configured `object_detail_distance` ceiling (`0` =
-    /// unset / title default). Immediately adopts a newly configured ceiling so
-    /// live F10 edits take effect on their transition frame.
-    pub fn set_ceiling_bits(&mut self, bits: u32) {
-        let valid = if bits == 0 {
+    fn sanitize_bits(bits: u32) -> u32 {
+        if bits == 0 {
             0
         } else {
             let v = f32::from_bits(bits);
             if v.is_finite() && v > 0.0 { bits } else { 0 }
-        };
+        }
+    }
+
+    /// Updates the user's configured `object_detail_distance` ceiling (`0` =
+    /// unset / title default). Idempotent when called from unrelated settings
+    /// applies with the same ceiling.
+    pub fn set_ceiling_bits(&mut self, bits: u32) -> bool {
+        let valid = Self::sanitize_bits(bits);
         if valid == self.ceiling_bits {
-            return;
+            return false;
         }
         self.ceiling_bits = valid;
         self.effective_bits = valid;
         self.ema_ms = None;
+        self.interrupted = false;
+        self.clear_window();
+        true
+    }
+
+    /// Reasserts the user's explicit F10 choice even if it round-tripped back
+    /// to the previous ceiling before `hand_over` drained the queue.
+    pub fn reassert_ceiling_bits(&mut self, bits: u32) {
+        let valid = Self::sanitize_bits(bits);
+        self.ceiling_bits = valid;
+        self.effective_bits = valid;
+        self.ema_ms = None;
+        self.interrupted = false;
         self.clear_window();
     }
 
@@ -139,15 +168,39 @@ impl Governor {
         frame_us: u32,
         draws: u64,
     ) -> Option<f32> {
+        self.observe_frame_band(enabled, menu_open, frame_us, draws, LOW_MS, HIGH_MS)
+    }
+
+    pub fn observe_frame_band(
+        &mut self,
+        enabled: bool,
+        menu_open: bool,
+        frame_us: u32,
+        draws: u64,
+        low_ms: f32,
+        high_ms: f32,
+    ) -> Option<f32> {
         if self.ceiling_bits == 0 {
             return None;
         }
         if !enabled {
             self.effective_bits = self.ceiling_bits;
+            self.interrupted = false;
             self.clear_window();
             return None;
         }
         if menu_open || draws < MIN_WORLD_DRAWS || frame_us == 0 {
+            if draws < MIN_WORLD_DRAWS {
+                self.clear_window();
+            }
+            if menu_open || draws < MIN_WORLD_DRAWS {
+                self.interrupted = true;
+            }
+            return None;
+        }
+        if self.interrupted {
+            // Skip the single post-pause / post-loading transition interval.
+            self.interrupted = false;
             return None;
         }
         let ms = (frame_us as f32 / 1_000.0).clamp(CLAMP_MIN_MS, CLAMP_MAX_MS);
@@ -173,7 +226,7 @@ impl Governor {
         let floor = DEFAULT_FLOOR.min(ceiling);
         let current = f32::from_bits(self.effective_bits).clamp(floor, ceiling);
 
-        if ema > HIGH_MS {
+        if ema > high_ms {
             self.calm_windows = 0;
             let next = round_hundredths(current - STEP_DOWN).clamp(floor, ceiling);
             if (next - current).abs() > 1e-4 {
@@ -181,7 +234,7 @@ impl Governor {
                 self.steps_down += 1;
                 return Some(next);
             }
-        } else if ema < LOW_MS {
+        } else if ema < low_ms {
             self.calm_windows += 1;
             if self.calm_windows >= CALM_WINDOWS_FOR_UP {
                 self.calm_windows = 0;
@@ -214,12 +267,21 @@ static STATE: Mutex<Governor> = Mutex::new(Governor::new());
 /// Synchronizes the configured `object_detail_distance` ceiling (`0` = unset).
 pub fn set_ceiling_bits(bits: u32) {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.set_ceiling_bits(bits);
+    let changed = g.set_ceiling_bits(bits);
     CEILING_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
     EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
-    if g.ceiling_bits() == 0 {
-        LAST_WRITTEN_BITS.store(0, Ordering::Relaxed);
+    if changed {
+        LAST_WRITTEN_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
     }
+}
+
+/// Reasserts the user's live F10 choice (including same-ceiling round-trips).
+pub fn reassert_ceiling_bits(bits: u32) {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.reassert_ceiling_bits(bits);
+    CEILING_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
+    EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
+    LAST_WRITTEN_BITS.store(g.ceiling_bits(), Ordering::Relaxed);
 }
 
 /// Notifies the governor whether the F10 settings overlay is open.
@@ -281,8 +343,13 @@ pub(crate) fn on_frame(now: Instant, frame_us: u32, draws: u64) {
     }
     let enabled = crate::perf_flags::lod_governor();
     let menu_open = MENU_OPEN.load(Ordering::Relaxed);
+    let (low_ms, high_ms) = if crate::dlssfg::asked_count() > 0 {
+        (LOW_MS, HIGH_MS)
+    } else {
+        (LOW_NO_FG_MS, HIGH_NO_FG_MS)
+    };
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = g.observe_frame(enabled, menu_open, frame_us, draws);
+    let _ = g.observe_frame_band(enabled, menu_open, frame_us, draws, low_ms, high_ms);
     EFFECTIVE_BITS.store(g.effective_bits(), Ordering::Relaxed);
     if !enabled {
         return;
@@ -390,5 +457,25 @@ mod tests {
         assert_eq!(f32::from_bits(g.effective_bits()), 0.25);
         assert_eq!(feed_window(&mut g, true, false, 70.0, 7_000), None);
         assert_eq!(f32::from_bits(g.effective_bits()), 0.25);
+    }
+
+    #[test]
+    fn menu_and_loading_transitions_drop_first_resume_interval_and_reassert_resets() {
+        let mut g = Governor::new();
+        g.set_ceiling_bits(0.75_f32.to_bits());
+        // 15 calm 46 ms world frames before a loading screen (`draws < 500`):
+        for _ in 0..(WINDOW_FRAMES - 1) {
+            assert_eq!(g.observe_frame(true, false, 46_000, 6_000), None);
+        }
+        // Loading screen clears partial window; multi-second resume interval (500 ms) is dropped!
+        assert_eq!(g.observe_frame(true, false, 50_000, 120), None);
+        assert_eq!(g.observe_frame(true, false, 500_000, 6_000), None);
+        assert_eq!(feed_window(&mut g, true, false, 48.0, 6_000), None);
+        assert_eq!(f32::from_bits(g.effective_bits()), 0.75);
+
+        // Step down to 0.71, then reassert the same 0.75 ceiling (F10 0.75 -> 0.5 -> 0.75 round-trip):
+        assert_eq!(feed_window(&mut g, true, false, 65.0, 7_000), Some(0.71));
+        g.reassert_ceiling_bits(0.75_f32.to_bits());
+        assert_eq!(f32::from_bits(g.effective_bits()), 0.75);
     }
 }

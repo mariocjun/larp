@@ -960,6 +960,12 @@ fn lod_want(want: Option<f64>) {
     larp_gpu::lod_governor::set_ceiling_bits(bits);
 }
 
+fn lod_want_reassert(want: Option<f64>) {
+    let bits = want.map_or(0, |v| (v as f32).to_bits());
+    LOD_WANT.store(bits, Ordering::Relaxed);
+    larp_gpu::lod_governor::reassert_ceiling_bits(bits);
+}
+
 /// One look at the title's world LOD scale and its correction: the value
 /// found before the write, when it wrote. Nothing is touched while nothing
 /// is asked for, and an equal value is not written again.
@@ -1002,8 +1008,12 @@ fn lod_say(said: &AtomicU8) -> bool {
 pub fn lod_scale_once() {
     let asked = LOD_WANT.load(Ordering::Relaxed);
     let want = larp_gpu::lod_governor::effective_for_hold(asked);
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
     let prev_written = larp_gpu::lod_governor::last_written_bits();
-    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+    let Some(was) = lod_hold(want, at) else {
+        if want != 0 && at != 0 && prev_written == 0 {
+            larp_gpu::lod_governor::note_written(want);
+        }
         return;
     };
     larp_gpu::lod_governor::note_written(want);
@@ -1397,7 +1407,7 @@ unsafe fn hand_over(manager: usize) {
         // ([`applying`]) follows to update it, e.g. `1` to `default` with the
         // title's own `1`.
         if o.def.key == LOD_KEY {
-            lod_want(o.written());
+            lod_want_reassert(o.written());
         }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
@@ -1761,6 +1771,20 @@ mod tests {
                 cell = 1.0f32.to_bits();
                 super::lod_scale_once();
                 assert_eq!(f32::from_bits(cell), 0.71);
+                assert_eq!(larp_gpu::lod_governor::clobbers(), before_clobbers + 2);
+
+                // Clean startup without title clobber (`applying()` + `frame_settings_mgr_apply`
+                // put 0.65 directly into `cell`): first governor step 0.65 -> 0.61 must NOT
+                // log or count a false clobber!
+                cell = 0.65f32.to_bits();
+                super::lod_want(Some(0.65));
+                super::lod_scale_once();
+                assert_eq!(larp_gpu::lod_governor::clobbers(), before_clobbers + 2);
+                for _ in 0..larp_gpu::lod_governor::WINDOW_FRAMES {
+                    larp_gpu::lod_governor::feed_frame_for_test(64_000, 7_500);
+                }
+                super::lod_scale_once();
+                assert_eq!(f32::from_bits(cell), 0.61);
                 assert_eq!(larp_gpu::lod_governor::clobbers(), before_clobbers + 2);
             }
         }

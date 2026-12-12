@@ -446,8 +446,8 @@ impl Module {
                     Op::Bin(Bin::SDiv, _, _) => float,
                     Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f32" => {
                         match args.first().and_then(|&op| self.int_value(op)) {
-                            // 21 Exp, 23 Log, 25 Rsqrt.
-                            Some(21 | 23 | 25) => true,
+                            // 21 Exp, 23 Log, 24 Sqrt, 25 Rsqrt.
+                            Some(21 | 23 | 24 | 25) => true,
                             // 6 FAbs.
                             Some(6) if depth > 0 => args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1)),
                             _ => false,

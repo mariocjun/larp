@@ -2050,6 +2050,7 @@ const COMPACT_GUARD_COOLDOWN_FRAMES: u64 = 300;
 struct CompactGuard {
     window_pooled: u64,
     window_frame: u64,
+    threshold_frame: Option<u64>,
     futile_bytes: u64,
     refused_passes: u32,
     cooldown_until: u64,
@@ -2060,11 +2061,20 @@ impl CompactGuard {
     const NEW: Self = Self {
         window_pooled: 0,
         window_frame: 0,
+        threshold_frame: None,
         futile_bytes: 0,
         refused_passes: 0,
         cooldown_until: 0,
         cooldown_free: 0,
     };
+
+    fn clear_active(&mut self) {
+        self.window_pooled = 0;
+        self.window_frame = 0;
+        self.threshold_frame = None;
+        self.futile_bytes = 0;
+        self.refused_passes = 0;
+    }
 
     /// Whether [`compact_look`] may run at `frame` given `pooled` heap bytes,
     /// `taken` bytes in those heaps, and heap `block` size.
@@ -2076,20 +2086,27 @@ impl CompactGuard {
                 && free >= self.cooldown_free.saturating_add(block.saturating_mul(2));
             if shrunk || free_surge {
                 self.cooldown_until = 0;
-                self.reset_window(frame, pooled);
+                self.clear_active();
                 return true;
             }
             return false;
         }
         if self.cooldown_until != 0 {
             self.cooldown_until = 0;
-            self.window_pooled = 0;
-            self.futile_bytes = 0;
-            self.refused_passes = 0;
+            self.clear_active();
         } else if self.window_pooled != 0 && pooled < self.window_pooled {
-            self.reset_window(frame, pooled);
+            self.clear_active();
         }
         true
+    }
+
+    /// Clears any active plateau when compaction has nothing to move, so an
+    /// idle stretch never pre-ages `window_frame` before a later active pass's
+    /// retired textures finish their [`GOING_FRAMES`] linger.
+    fn note_idle(&mut self) {
+        if self.cooldown_until == 0 {
+            self.clear_active();
+        }
     }
 
     /// Records the outcome of one [`compact_look`] pass; returns `true` when
@@ -2104,19 +2121,20 @@ impl CompactGuard {
         refused: u32,
     ) -> bool {
         if moved == 0 && refused == 0 {
-            if self.window_pooled != 0 && pooled < self.window_pooled {
-                self.reset_window(frame, pooled);
-            }
+            self.note_idle();
             return false;
         }
         if self.window_pooled == 0 || pooled != self.window_pooled {
             // First active pass, a heap was freed (`pooled < window_pooled`), or
             // new heaps grew for streaming demand (`pooled > window_pooled`):
-            // anchor a fresh settle window at this plateau.
+            // anchor a fresh settle window on this active pass.
             self.window_pooled = pooled;
             self.window_frame = frame;
             self.futile_bytes = moved_bytes;
             self.refused_passes = u32::from(moved == 0 && refused > 0);
+            let crossed = self.futile_bytes >= COMPACT_GUARD_FUTILE_BYTES
+                || self.refused_passes >= COMPACT_GUARD_REFUSED_PASSES;
+            self.threshold_frame = crossed.then_some(frame);
             return false;
         }
         self.futile_bytes = self.futile_bytes.saturating_add(moved_bytes);
@@ -2125,32 +2143,31 @@ impl CompactGuard {
         } else if moved > 0 {
             self.refused_passes = 0;
         }
+        let crossed = self.futile_bytes >= COMPACT_GUARD_FUTILE_BYTES
+            || self.refused_passes >= COMPACT_GUARD_REFUSED_PASSES;
+        if crossed && self.threshold_frame.is_none() {
+            self.threshold_frame = Some(frame);
+        }
         let settled = frame.saturating_sub(self.window_frame) >= COMPACT_GUARD_SETTLE_FRAMES;
-        if settled
-            && (self.futile_bytes >= COMPACT_GUARD_FUTILE_BYTES
-                || self.refused_passes >= COMPACT_GUARD_REFUSED_PASSES)
-        {
+        let lingered = self
+            .threshold_frame
+            .is_some_and(|tf| frame.saturating_sub(tf) >= GOING_FRAMES);
+        if crossed && settled && lingered {
             self.cooldown_until = frame.saturating_add(COMPACT_GUARD_COOLDOWN_FRAMES);
             self.cooldown_free = pooled.saturating_sub(taken);
+            self.threshold_frame = None;
             self.futile_bytes = 0;
             self.refused_passes = 0;
             return true;
         }
         false
     }
-
-    fn reset_window(&mut self, frame: u64, pooled: u64) {
-        self.window_pooled = pooled;
-        self.window_frame = frame;
-        self.futile_bytes = 0;
-        self.refused_passes = 0;
-    }
 }
 
 static COMPACT_GUARD: Mutex<CompactGuard> = Mutex::new(CompactGuard::NEW);
 
 fn pooled_and_taken() -> Option<(u64, u64)> {
-    let ([_, pooled, all], [_, taken_all]) = (crate::texheap::blocks()?, crate::texheap::bytes()?);
+    let [_, pooled, all, taken_all] = crate::texheap::blocks_and_taken()?;
     Some((pooled, taken_all.saturating_sub(all.saturating_sub(pooled))))
 }
 
@@ -2208,7 +2225,15 @@ fn compact_look() {
             return;
         }
     }
-    let Some(order) = with_mips(compact) else { return };
+    let Some(order) = with_mips(compact) else {
+        if guard_on {
+            COMPACT_GUARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_idle();
+        }
+        return;
+    };
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     let mut placed = Vec::new();
     for g in order {
@@ -2258,14 +2283,21 @@ fn compact_look() {
         COMPACTED[1].fetch_add(bytes, Relaxed);
         (moved, bytes)
     };
-    if guard_on && (moved > 0 || refused > 0) && let Some((pooled, taken)) = pooled_and_taken() {
-        let frame = crate::frame::current();
-        let entered = COMPACT_GUARD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .observe_pass(frame, pooled, taken, moved, bytes, refused);
-        if entered {
-            COMPACT_GUARD_COUNTS[1].fetch_add(1, Relaxed);
+    if guard_on {
+        if moved == 0 && refused == 0 {
+            COMPACT_GUARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_idle();
+        } else if let Some((pooled, taken)) = pooled_and_taken() {
+            let frame = crate::frame::current();
+            let entered = COMPACT_GUARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_pass(frame, pooled, taken, moved, bytes, refused);
+            if entered {
+                COMPACT_GUARD_COUNTS[1].fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -2398,20 +2430,45 @@ mod compact_guard_tests {
         let mut g = CompactGuard::NEW;
         let pooled = 20 * B;
         let taken = 17 * B;
-        // Three passes within frames 100..104 (< COMPACT_GUARD_SETTLE_FRAMES) copy 72 MiB total:
-        // must NOT trigger cooldown before the 3-frame linger + retirement window has elapsed.
+        // Three passes within frames 100..104 (< COMPACT_GUARD_SETTLE_FRAMES) copy 72 MiB total
+        // (crossing 64 MiB at frame 104): neither frame 104 nor frame 106 (only 2 frames after
+        // the threshold-crossing pass, < GOING_FRAMES = 3) may cool down prematurely.
         for f in [100u64, 102, 104] {
             assert!(g.may_run(f, pooled, taken, B));
             assert!(!g.observe_pass(f, pooled, taken, 16, 24 << 20, 0));
         }
-        // Once >= 6 frames have elapsed with `pooled` still unchanged, the next pass triggers cooldown.
-        let settle_frame = 100 + COMPACT_GUARD_SETTLE_FRAMES;
+        assert!(!g.observe_pass(106, pooled, taken, 4, 4 << 20, 0));
+        // Once >= 6 frames since the first pass AND >= GOING_FRAMES (3) since crossing 64 MiB
+        // have elapsed with `pooled` still unchanged, the next pass triggers cooldown.
+        let settle_frame = 107;
         assert!(g.may_run(settle_frame, pooled, taken, B));
         assert!(g.observe_pass(settle_frame, pooled, taken, 4, 4 << 20, 0));
         assert_eq!(g.cooldown_until, settle_frame + COMPACT_GUARD_COOLDOWN_FRAMES);
         assert!(!g.may_run(settle_frame + 10, pooled, taken, B));
         // Cooldown expires naturally at `cooldown_until`.
         assert!(g.may_run(settle_frame + COMPACT_GUARD_COOLDOWN_FRAMES, pooled, taken, B));
+    }
+
+    #[test]
+    fn idle_gaps_do_not_age_settle_window_or_skip_going_frames_linger() {
+        let mut g = CompactGuard::NEW;
+        let pooled = 19 * B;
+        let taken = 16 * B;
+        // One small pass at frame 100, then compaction goes idle until frame 208.
+        assert!(g.may_run(100, pooled, taken, B));
+        assert!(!g.observe_pass(100, pooled, taken, 2, 4 << 20, 0));
+        g.note_idle();
+
+        // Active passes at frames 208 and 209 copy 64 MiB total: must NOT cool down at 209
+        // (1 frame after 208, before vacated heaps get their 3-frame linger).
+        assert!(g.may_run(208, pooled, taken, B));
+        assert!(!g.observe_pass(208, pooled, taken, 16, 32 << 20, 0));
+        assert!(g.may_run(209, pooled, taken, B));
+        assert!(!g.observe_pass(209, pooled, taken, 16, 32 << 20, 0));
+        assert_eq!(g.cooldown_until, 0);
+        // After full settle window (208 + 6 = 214, and >= 209 + 3 = 212) with pooled unchanged:
+        assert!(g.observe_pass(208 + COMPACT_GUARD_SETTLE_FRAMES, pooled, taken, 1, 1 << 20, 0));
+        assert_eq!(g.cooldown_until, 208 + COMPACT_GUARD_SETTLE_FRAMES + COMPACT_GUARD_COOLDOWN_FRAMES);
     }
 
     #[test]
@@ -2431,10 +2488,11 @@ mod compact_guard_tests {
         // Likewise, if `Store::trim` drops kept textures and `pooled` shrinks while cooling, wake up.
         assert!(!g.observe_pass(40, pooled, taken, 0, 0, 4));
         for step in 1..COMPACT_GUARD_REFUSED_PASSES {
-            let f = 40 + u64::from(step) + 1;
-            let cooled = g.observe_pass(f, pooled, taken, 0, 0, 4);
-            assert_eq!(cooled, step + 1 == COMPACT_GUARD_REFUSED_PASSES);
+            let f = 40 + u64::from(step);
+            assert!(!g.observe_pass(f, pooled, taken, 0, 0, 4));
         }
+        // Threshold (6th refused pass) crossed at frame 45; cooldown fires after GOING_FRAMES (3) linger at frame 48.
+        assert!(g.observe_pass(48, pooled, taken, 0, 0, 4));
         assert!(!g.may_run(50, pooled, taken, B));
         assert!(g.may_run(51, pooled - B, taken, B));
     }
