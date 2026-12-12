@@ -988,9 +988,134 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
+    #[cfg(test)]
     fn given(&mut self, b: Bool, known: Bool) -> Bool {
         let forced = self.forced_vars(known);
         self.given_with(b, forced.as_deref())
+    }
+
+    /// Unique non-terminal ROBDD nodes reachable from `b`, capped at `cap + 1`.
+    fn dag_size(&self, b: Bool, cap: usize) -> usize {
+        if b.0 <= Bool::TRUE.0 {
+            return 0;
+        }
+        let (_, lo, hi) = self.nodes[b.0 as usize];
+        if lo.0 <= Bool::TRUE.0 && hi.0 <= Bool::TRUE.0 {
+            return 1;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![b];
+        while let Some(u) = stack.pop() {
+            if u.0 <= Bool::TRUE.0 || !seen.insert(u) {
+                continue;
+            }
+            if seen.len() > cap {
+                return seen.len();
+            }
+            let (_, l, h) = self.nodes[u.0 as usize];
+            stack.push(l);
+            stack.push(h);
+        }
+        seen.len()
+    }
+
+    /// Coudert & Madre (ICCAD 1990) ROBDD `Restrict(f, c)` with existential
+    /// projection of care-only variables (`vc < vf`), bounded by `limit` so
+    /// per-call budget exhaustion never sets `self.overflow`.
+    fn restrict_care_bounded(
+        &mut self,
+        f: Bool,
+        c: Bool,
+        limit: usize,
+        memo: &mut Map<(Bool, Bool), Bool>,
+    ) -> Option<Bool> {
+        if f.0 <= Bool::TRUE.0 || c == Bool::TRUE {
+            return Some(f);
+        }
+        if c == Bool::FALSE {
+            return None;
+        }
+        if f == c {
+            return Some(Bool::TRUE);
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return Some(r);
+        }
+        let (vf, f0, f1) = self.nodes[f.0 as usize];
+        let (vc, c0, c1) = self.nodes[c.0 as usize];
+        let r = if vc < vf {
+            let proj = self.ite_bounded(c0, Bool::TRUE, c1, limit)?;
+            self.restrict_care_bounded(f, proj, limit, memo)?
+        } else if vf < vc {
+            let lo = self.restrict_care_bounded(f0, c, limit, memo)?;
+            let hi = self.restrict_care_bounded(f1, c, limit, memo)?;
+            self.mk_bounded(vf, lo, hi, limit)?
+        } else if c0 == Bool::FALSE {
+            self.restrict_care_bounded(f1, c1, limit, memo)?
+        } else if c1 == Bool::FALSE {
+            self.restrict_care_bounded(f0, c0, limit, memo)?
+        } else {
+            let lo = self.restrict_care_bounded(f0, c0, limit, memo)?;
+            let hi = self.restrict_care_bounded(f1, c1, limit, memo)?;
+            self.mk_bounded(vf, lo, hi, limit)?
+        };
+        memo.insert((f, c), r);
+        Some(r)
+    }
+
+    /// Simplifies `b` under care set `known` using unitary forced substitution
+    /// (`given_with`) followed by bounded Coudert-Madre `Restrict` gated by
+    /// Hong et al. (DAC 1997) size monotonicity (`dag_size(r) < dag_size(base)`).
+    /// Always satisfies `(result ^ b) & known == FALSE` and never grows the DAG
+    /// or sets `self.overflow`.
+    fn safe_restrict_with(
+        &mut self,
+        b: Bool,
+        known: Bool,
+        forced: Option<&[u8]>,
+        care_rem: &mut Map<Bool, Bool>,
+    ) -> Bool {
+        let base = self.given_with(b, forced);
+        if base.0 <= Bool::TRUE.0 || known.0 <= Bool::TRUE.0 || self.overflow {
+            return base;
+        }
+        // A single-literal ROBDD cannot shrink to a constant without `known`
+        // forcing its variable, which `forced_vars` already handled.
+        let (_, blo, bhi) = self.nodes[base.0 as usize];
+        if blo.0 <= Bool::TRUE.0 && bhi.0 <= Bool::TRUE.0 {
+            return base;
+        }
+        let c = *care_rem
+            .entry(known)
+            .or_insert_with(|| self.given_with(known, forced));
+        if c.0 <= Bool::TRUE.0 || self.overflow {
+            return base;
+        }
+        let base_size = self.dag_size(base, 512);
+        let room = 256usize.max(base_size.saturating_mul(4));
+        let limit = self.nodes.len().saturating_add(room).min(MAX_NODES - 1);
+        if self.nodes.len() >= limit {
+            return base;
+        }
+        let mut memo: Map<(Bool, Bool), Bool> = Map::default();
+        let Some(r) = self.restrict_care_bounded(base, c, limit, &mut memo) else {
+            return base;
+        };
+        if r == base {
+            return base;
+        }
+        if r.0 <= Bool::TRUE.0 || self.dag_size(r, base_size - 1) < base_size {
+            r
+        } else {
+            base
+        }
+    }
+
+    /// Convenience wrapper around [`Self::safe_restrict_with`].
+    fn safe_restrict(&mut self, b: Bool, known: Bool) -> Bool {
+        let forced = self.forced_vars(known);
+        let mut care_rem: Map<Bool, Bool> = Map::default();
+        self.safe_restrict_with(b, known, forced.as_deref(), &mut care_rem)
     }
 }
 
@@ -1560,7 +1685,7 @@ impl<'a> Lanes<'a> {
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));
                     }
-                    self.b.given(m, e)
+                    self.b.safe_restrict(m, e)
                 })
                 .collect();
             if !sites.is_empty() {
@@ -1571,6 +1696,7 @@ impl<'a> Lanes<'a> {
         let blocks = &self.p.blocks;
         let b = &mut self.b;
         let mut forced_cache: Map<Bool, Option<Vec<u8>>> = Map::default();
+        let mut care_rem: Map<Bool, Bool> = Map::default();
         let mut gcache: Map<(Bool, Bool), Option<Bool>> = Map::default();
         let mut bdd_seen: Set<(Bool, Bool)> = Set::default();
         let guards = blocks
@@ -1592,7 +1718,8 @@ impl<'a> Lanes<'a> {
                                 None
                             } else {
                                 let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
-                                Some(b.given_with(e, f.as_deref()))
+                                let r = b.safe_restrict_with(e, cn, f.as_deref(), &mut care_rem);
+                                (r != Bool::TRUE).then_some(r)
                             }
                         }),
                     })
@@ -1612,7 +1739,7 @@ impl<'a> Lanes<'a> {
                     let cn = cond[n];
                     let when = *when_cache.entry((w, cn)).or_insert_with(|| {
                         let f = forced_cache.entry(cn).or_insert_with(|| b.forced_vars(cn));
-                        b.given_with(w, f.as_deref())
+                        b.safe_restrict_with(w, cn, f.as_deref(), &mut care_rem)
                     });
                     LaneExit::Branch {
                         when,
@@ -1715,7 +1842,7 @@ impl<'a> Lanes<'a> {
                     leaks.insert(site.block);
                 }
             }
-            left.insert(site.block, self.b.given(gone, cond[site.block]));
+            left.insert(site.block, self.b.safe_restrict(gone, cond[site.block]));
         }
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
@@ -2140,7 +2267,7 @@ impl<'a> Lanes<'a> {
                     && let Some((m, true)) = self.operand(inst, a)
                 {
                     let e = exec.unwrap_or(Bool::TRUE);
-                    let own = self.b.given(m, e);
+                    let own = self.b.safe_restrict(m, e);
                     if self.b.implies(m, e)
                         && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
                     {
@@ -2634,5 +2761,81 @@ mod tests {
             pool.push(r);
             check(&mut b, r, x);
         }
+    }
+
+    #[test]
+    fn safe_restrict_preserves_care_equivalence_shrinks_post_join_and_never_grows() {
+        let mut b = Bools::new();
+        let a = b.atom(Atom::Uniform(Value(0)), 0);
+        let c = b.atom(Atom::Uniform(Value(1)), 1);
+        let d = b.atom(Atom::Uniform(Value(2)), 2);
+
+        // Post-join disjunction care = a | c: no single atom is forced, so `given`
+        // cannot simplify either formula.
+        let care = b.or(a, c);
+        let na = b.not(a);
+        let nc = b.not(c);
+        let dead = b.and(na, nc);
+        assert_eq!(b.given(dead, care), dead, "given misses disjunctive contradiction");
+        assert_eq!(
+            b.safe_restrict(dead, care),
+            Bool::FALSE,
+            "safe_restrict collapses !a & !c under a | c to FALSE"
+        );
+
+        let cd = b.and(c, d);
+        let guard = b.or(a, cd);
+        assert_eq!(b.given(guard, care), guard, "given leaves a | (c & d) untouched");
+        let shrunk = b.safe_restrict(guard, care);
+        assert_eq!(shrunk, b.or(a, d), "safe_restrict simplifies a | (c & d) under a | c to a | d");
+        assert!(b.dag_size(shrunk, 64) < b.dag_size(guard, 64));
+
+        // Exhaustive randomized property test: exact care-set equivalence and
+        // Hong et al. (DAC 1997) size monotonicity across 50x50 random 7-var BDDs.
+        let mut state = 0x517C_C1B7_2722_0A95u64;
+        let mut pool = vec![Bool::FALSE, Bool::TRUE, a, c, d];
+        for i in 3..7u32 {
+            pool.push(b.atom(Atom::Uniform(Value(i)), i as usize));
+        }
+        for _ in 0..90 {
+            let pick = |s: &mut u64, pool: &[Bool]| pool[next(s) as usize % pool.len()];
+            let (x, y) = (pick(&mut state, &pool), pick(&mut state, &pool));
+            let r = match next(&mut state) % 4 {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.not(x),
+                _ => b.xor(x, y),
+            };
+            pool.push(r);
+        }
+        let sample = &pool[..pool.len().min(50)];
+        let mut shrunk_count = 0usize;
+        for &known in sample {
+            let forced = b.forced_vars(known);
+            let mut care_rem: Map<Bool, Bool> = Map::default();
+            for &f in sample {
+                let base = b.given_with(f, forced.as_deref());
+                let got = b.safe_restrict_with(f, known, forced.as_deref(), &mut care_rem);
+                // Formal soundness: (got ^ f) & known == FALSE
+                let diff = b.xor(got, f);
+                assert_eq!(
+                    b.and(diff, known),
+                    Bool::FALSE,
+                    "safe_restrict violated care-set equivalence for f={f:?} known={known:?}"
+                );
+                // Strict size safety: dag_size(got) <= dag_size(base)
+                let gs = b.dag_size(got, 1024);
+                let bs = b.dag_size(base, 1024);
+                assert!(
+                    gs <= bs,
+                    "safe_restrict grew DAG size from {bs} to {gs} for f={f:?} known={known:?}"
+                );
+                if gs < bs {
+                    shrunk_count += 1;
+                }
+            }
+        }
+        assert!(shrunk_count > 0, "randomized corpus should trigger genuine shrink cases");
+        assert!(!b.overflowed(), "safe_restrict must never poison overflow");
     }
 }
