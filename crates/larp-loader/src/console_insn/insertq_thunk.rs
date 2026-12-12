@@ -366,9 +366,9 @@ mod host {
         if !ON.load(Relaxed) || tried_in(&TRIED, at).is_some() || !has_free_slot_in(&TRIED) {
             return;
         }
-        if super::super::REPLACING.swap(true, Acquire) {
+        let Some(_replacing) = super::super::try_begin_replacing() else {
             return;
-        }
+        };
         if tried_in(&TRIED, at).is_none() && has_free_slot_in(&TRIED) {
             let state = State {
                 pool: &POOL,
@@ -389,7 +389,6 @@ mod host {
                 }
             }
         }
-        super::super::REPLACING.store(false, Release);
     }
 
     /// [`patch`]'s work against explicit pool/table state, `REPLACING` held.
