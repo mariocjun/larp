@@ -970,6 +970,10 @@ struct State {
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
+    /// Blocking enumerations in flight on their registering threads, with any
+    /// live transitions observed by [`State::poll`] meanwhile held until the
+    /// initial [`STATUS_CONNECTED`] snapshot finishes delivering in order.
+    enumerating: Vec<(u64, Vec<Event>)>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
 }
@@ -1025,6 +1029,7 @@ impl Hub {
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
+                enumerating: Vec::new(),
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
@@ -1227,12 +1232,18 @@ impl State {
             } else {
                 (STATUS_CONNECTED, 0)
             };
-            events.extend(
-                self.callbacks
-                    .iter()
-                    .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
-                    .map(|r| r.event(index, now, current, previous)),
-            );
+            for r in &self.callbacks {
+                if r.matches(devices, index) && r.status & STATUS_CONNECTED != 0 {
+                    let event = r.event(index, now, current, previous);
+                    if let Some((_, deferred)) =
+                        self.enumerating.iter_mut().find(|(t, _)| *t == r.token)
+                    {
+                        deferred.push(event);
+                    } else {
+                        events.push(event);
+                    }
+                }
+            }
         }
     }
 }
@@ -1275,6 +1286,134 @@ fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
     assert!(off.starts_with("host pads: from XInput only"));
     assert!(off.contains("LARP_DUALSENSE=0"));
     assert!(off.ends_with(": SDL3.dll not loaded from X"));
+}
+
+#[cfg(test)]
+#[test]
+fn blocking_enumeration_orders_concurrent_poll_transitions_and_publishes_token() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier};
+
+    struct MockSource {
+        pads: Arc<Mutex<[Option<PadState>; PADS]>>,
+    }
+    impl Source for MockSource {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            lock(&self.pads)[slot]
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    struct Ctx {
+        out_token: AtomicU64,
+        token_matches: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        first_hit: AtomicUsize,
+        b_entered: Barrier,
+        b_polled: Barrier,
+        events: Mutex<Vec<(usize, u32, u32)>>,
+    }
+
+    extern "system" fn on_device(
+        token: u64,
+        raw: *mut c_void,
+        device: *const Device,
+        _ts: u64,
+        current: u32,
+        previous: u32,
+    ) {
+        // SAFETY: `Ctx` and `Device` live for the whole test.
+        let (ctx, index) = unsafe { (&*raw.cast::<Ctx>(), (*device).index) };
+        if ctx.out_token.load(Ordering::Relaxed) == token && token != 0 {
+            ctx.token_matches.fetch_add(1, Ordering::Relaxed);
+        }
+        let now_in = ctx.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        ctx.max_in_flight.fetch_max(now_in, Ordering::SeqCst);
+        lock(&ctx.events).push((index, current, previous));
+        if index == 0
+            && current == STATUS_CONNECTED
+            && ctx.first_hit.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            ctx.b_entered.wait();
+            ctx.b_polled.wait();
+        }
+        ctx.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    let pads = Arc::new(Mutex::new([None; PADS]));
+    {
+        let mut p = lock(&pads);
+        p[0] = Some(PadState::default());
+        p[1] = Some(PadState::default());
+    }
+    let hub = Hub::new(Box::new(MockSource {
+        pads: Arc::clone(&pads),
+    }));
+    hub.poll();
+
+    let ctx = Arc::new(Ctx {
+        out_token: AtomicU64::new(0),
+        token_matches: AtomicUsize::new(0),
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        first_hit: AtomicUsize::new(0),
+        b_entered: Barrier::new(2),
+        b_polled: Barrier::new(2),
+        events: Mutex::new(Vec::new()),
+    });
+    let ctx_reg = Arc::clone(&ctx);
+    let reg_thread = std::thread::spawn(move || {
+        let raw_ctx = Arc::as_ptr(&ctx_reg).cast_mut().cast();
+        let out_ptr = ctx_reg.out_token.as_ptr();
+        assert_eq!(
+            register_device(
+                &hub.object,
+                std::ptr::null(),
+                GAMEPAD_KIND,
+                STATUS_CONNECTED,
+                2, // GameInputBlockingEnumeration
+                raw_ctx,
+                Some(on_device),
+                out_ptr,
+            ),
+            S_OK
+        );
+    });
+
+    ctx.b_entered.wait();
+    // Disconnect slot 1 on the poll thread while blocking enumeration is still inside slot 0.
+    lock(&pads)[1] = None;
+    hub.poll();
+    ctx.b_polled.wait();
+    reg_thread.join().expect("register_device thread");
+
+    let events = lock(&ctx.events).clone();
+    let slot1: Vec<(u32, u32)> = events
+        .iter()
+        .filter(|&&(idx, _, _)| idx == 1)
+        .map(|&(_, cur, prev)| (cur, prev))
+        .collect();
+    assert_eq!(
+        ctx.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "poll thread must not invoke callback concurrently with blocking enumeration: {events:?}"
+    );
+    assert_eq!(
+        slot1,
+        vec![(STATUS_CONNECTED, 0), (0, STATUS_CONNECTED)],
+        "slot 1 must observe initial Connect before polled Disconnect: {events:?}"
+    );
+    assert_eq!(
+        ctx.token_matches.load(Ordering::Relaxed),
+        events.len(),
+        "out token must be written before any callback runs"
+    );
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
@@ -1535,6 +1674,7 @@ extern "system" fn register_device(
         callback,
     };
     let mut found = Vec::new();
+    let blocking_enum;
     {
         let mut state = hub.state();
         if enumeration != 0 && status & STATUS_CONNECTED != 0 {
@@ -1550,16 +1690,41 @@ extern "system" fn register_device(
             devices = found.len(),
             "input: device callback registered"
         );
+        if !out.is_null() {
+            // SAFETY: checked non-null; published under `hub.state()` before
+            // `state.callbacks` exposes `registration` to the poll thread.
+            unsafe { out.write(registration.token) };
+        }
+        blocking_enum = enumeration != 0 && enumeration != ASYNC_ENUMERATION && !found.is_empty();
+        if blocking_enum {
+            state.enumerating.push((registration.token, Vec::new()));
+        }
         state.callbacks.push(registration);
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);
         }
     }
-    if !out.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { out.write(registration.token) };
-    }
     hub.deliver(found);
+    if blocking_enum {
+        loop {
+            let deferred = {
+                let mut state = hub.state();
+                match state
+                    .enumerating
+                    .iter()
+                    .position(|(t, _)| *t == registration.token)
+                {
+                    None => break,
+                    Some(i) if state.enumerating[i].1.is_empty() => {
+                        state.enumerating.swap_remove(i);
+                        break;
+                    }
+                    Some(i) => std::mem::take(&mut state.enumerating[i].1),
+                }
+            };
+            hub.deliver(deferred);
+        }
+    }
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
@@ -1577,6 +1742,7 @@ fn forget(this: This, token: u64) {
     let mut state = hub(this).state();
     state.callbacks.retain(|r| r.token != token);
     state.pending.retain(|e| e.registration.token != token);
+    state.enumerating.retain(|(t, _)| *t != token);
 }
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
