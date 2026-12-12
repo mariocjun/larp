@@ -344,37 +344,37 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    let mut shares = BitMatrix::new(ones.len());
     for there in by_page.values() {
         for &i in there {
             for &j in there {
-                shares[i][j] = i != j;
+                if i != j {
+                    shares.set(i, j);
+                }
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
     let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    for h in 0..heaps_n {
+        let group: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == h).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let items: Vec<PackItem> = group
             .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+            .map(|&i| PackItem {
+                id: i,
+                size: ones[i].size,
+                alignment: ones[i].alignment,
+                tie_key: ones[i].address,
+            })
+            .collect();
+        let group_offsets = pack_heap(&items, &shares);
+        for (&idx, &at) in group.iter().zip(&group_offsets) {
+            offsets[idx] = at;
+            placed[h].push((at, at + ones[idx].size, idx));
         }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
@@ -495,4 +495,725 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+/// Flat row-major bitset matrix (`n x n`) storing the symmetric page-sharing
+/// relation (`shares(i, j) == true` iff `i` and `j` share at least one physical
+/// console page and may overlap in host heap offsets).
+struct BitMatrix {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl BitMatrix {
+    fn new(n: usize) -> Self {
+        let words = n.div_ceil(64);
+        Self {
+            words,
+            bits: vec![0u64; n * words],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, j: usize) {
+        self.bits[i * self.words + (j >> 6)] |= 1u64 << (j & 63);
+    }
+
+    #[inline]
+    fn get(&self, i: usize, j: usize) -> bool {
+        (self.bits[i * self.words + (j >> 6)] & (1u64 << (j & 63))) != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PackItem {
+    id: usize,
+    size: u64,
+    alignment: u64,
+    tie_key: usize,
+}
+
+#[derive(Clone, Copy)]
+enum FitMode {
+    FirstFit,
+    BestFitGap,
+}
+
+/// Packs one heap's alias-pool members into non-overlapping aligned offsets
+/// (for every pair not sharing a console page) using conflict-graph heuristics:
+///
+/// 1. Replaces the naive `O(n^3)` scan with an exact `O(n^2)` single-sweep
+///    interval placement over sorted intervals.
+/// 2. Evaluates a deterministic portfolio over the weighted conflict graph
+///    (edges where `!shares(i, j)`):
+///    - baseline `Reverse(size)` First-Fit (guarantees result is never worse
+///      than before),
+///    - `Reverse(size)` Best-Fit-Gap,
+///    - weighted conflict degree (`sum_{j conflicts i} size[j]`, Chaitin/Briggs),
+///    - `size + weighted conflict degree`,
+///    - heavy weighted clique core first (greedy clique lower bound),
+///    - dynamic weighted DSATUR (Brélaz 1979 adapted to byte-weighted conflicts).
+/// 3. Runs bounded critical-path promotion iterations on the best permutation,
+///    terminating early if makespan reaches the weighted clique lower bound.
+fn pack_heap(items: &[PackItem], shares: &BitMatrix) -> Vec<u64> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![0];
+    }
+
+    // Build local conflict adjacency bitmatrix (m x m, where conflict(a, b) = a != b && !shares(id[a], id[b])).
+    let mut conflict = BitMatrix::new(n);
+    let mut wdeg = vec![0u64; n];
+    for a in 0..n {
+        let ia = items[a].id;
+        for b in (a + 1)..n {
+            let ib = items[b].id;
+            if !shares.get(ia, ib) {
+                conflict.set(a, b);
+                conflict.set(b, a);
+                wdeg[a] = wdeg[a].saturating_add(items[b].size);
+                wdeg[b] = wdeg[b].saturating_add(items[a].size);
+            }
+        }
+    }
+
+    let mut placed_buf: Vec<(u64, u64, usize)> = Vec::with_capacity(n);
+    let mut trial_offsets = vec![0u64; n];
+
+    // 1. Baseline ordering: Reverse(size), First-Fit (guarantees monotonicity vs previous code).
+    let mut by_size: Vec<usize> = (0..n).collect();
+    by_size.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].tie_key));
+    let mut best_top = eval_order(items, &conflict, &by_size, FitMode::FirstFit, &mut placed_buf, &mut trial_offsets);
+    let mut best_offsets = trial_offsets.clone();
+    let mut best_order = by_size.clone();
+    let mut best_mode = FitMode::FirstFit;
+
+    // Lower bound: greedy heavy weighted clique (no valid packing can beat `clique_lb`).
+    let (clique, clique_lb) = greedy_weighted_clique(items, &conflict, &wdeg);
+    if best_top <= clique_lb {
+        return best_offsets;
+    }
+
+    let mut consider = |order: &[usize], mode: FitMode| -> bool {
+        let top = eval_order(items, &conflict, order, mode, &mut placed_buf, &mut trial_offsets);
+        if top < best_top {
+            best_top = top;
+            best_offsets.copy_from_slice(&trial_offsets);
+            best_order.clear();
+            best_order.extend_from_slice(order);
+            best_mode = mode;
+        }
+        best_top <= clique_lb
+    };
+
+    // 2. Reverse(size) with Best-Fit-Gap.
+    if consider(&by_size, FitMode::BestFitGap) {
+        return best_offsets;
+    }
+
+    // 3. Alignment-first (eliminates 4 MiB MSAA alignment holes mid-heap).
+    let mut by_align: Vec<usize> = (0..n).collect();
+    by_align.sort_by_key(|&i| {
+        (
+            std::cmp::Reverse(items[i].alignment),
+            std::cmp::Reverse(items[i].size),
+            items[i].tie_key,
+        )
+    });
+    if consider(&by_align, FitMode::FirstFit) || consider(&by_align, FitMode::BestFitGap) {
+        return best_offsets;
+    }
+
+    // 4. Weighted conflict degree (Chaitin/Briggs interference weight).
+    let mut by_wdeg: Vec<usize> = (0..n).collect();
+    by_wdeg.sort_by_key(|&i| (std::cmp::Reverse(wdeg[i]), std::cmp::Reverse(items[i].size), items[i].tie_key));
+    if consider(&by_wdeg, FitMode::FirstFit) || consider(&by_wdeg, FitMode::BestFitGap) {
+        return best_offsets;
+    }
+
+    // 5. Size + weighted conflict degree (proxy for heaviest clique neighborhood).
+    let mut by_total: Vec<usize> = (0..n).collect();
+    by_total.sort_by_key(|&i| {
+        (
+            std::cmp::Reverse(items[i].size.saturating_add(wdeg[i])),
+            std::cmp::Reverse(items[i].size),
+            items[i].tie_key,
+        )
+    });
+    if consider(&by_total, FitMode::FirstFit) || consider(&by_total, FitMode::BestFitGap) {
+        return best_offsets;
+    }
+
+    // 6. Heavy weighted clique core first, followed by remaining items by Reverse(size).
+    let mut in_clique = vec![false; n];
+    let mut clique_first = Vec::with_capacity(n);
+    for &u in &clique {
+        in_clique[u] = true;
+        clique_first.push(u);
+    }
+    clique_first.sort_by_key(|&i| (std::cmp::Reverse(items[i].alignment), std::cmp::Reverse(items[i].size), items[i].tie_key));
+    for &u in &by_size {
+        if !in_clique[u] {
+            clique_first.push(u);
+        }
+    }
+    if consider(&clique_first, FitMode::FirstFit) || consider(&clique_first, FitMode::BestFitGap) {
+        return best_offsets;
+    }
+
+    // 7. Dynamic Weighted-DSATUR (Brélaz 1979 adapted to DSA byte saturation).
+    let dsatur = weighted_dsatur_order(items, &conflict, &wdeg);
+    if consider(&dsatur, FitMode::FirstFit) || consider(&dsatur, FitMode::BestFitGap) {
+        return best_offsets;
+    }
+    drop(consider);
+
+    // 8. Critical-path promotion: test promoting the highest-ending vertex and
+    // its blocking chain to the front (up to 8 single-vertex + 4 chain rounds,
+    // stopping early on clique optimality).
+    let mut run_critical = |full_chain: bool, rounds: usize| {
+        let mut cur_order = best_order.clone();
+        let mut cur_offsets = best_offsets.clone();
+        let mut cur_top = best_top;
+        let mut cur_mode = best_mode;
+        let mut in_chain = vec![false; n];
+        for _ in 0..rounds {
+            if best_top <= clique_lb {
+                break;
+            }
+            let Some(mut cur_v) = (0..n)
+                .filter(|&u| cur_offsets[u] + items[u].size == cur_top)
+                .max_by_key(|&u| (items[u].size, items[u].alignment))
+            else {
+                break;
+            };
+            in_chain.fill(false);
+            let mut chain = vec![cur_v];
+            in_chain[cur_v] = true;
+            if full_chain {
+                while cur_offsets[cur_v] > 0 {
+                    let target_start = cur_offsets[cur_v];
+                    let blocker = (0..n)
+                        .filter(|&j| {
+                            !in_chain[j]
+                                && conflict.get(cur_v, j)
+                                && cur_offsets[j] + items[j].size <= target_start
+                        })
+                        .max_by_key(|&j| (cur_offsets[j] + items[j].size, items[j].size));
+                    let Some(prev) = blocker else {
+                        break;
+                    };
+                    in_chain[prev] = true;
+                    chain.push(prev);
+                    cur_v = prev;
+                }
+                chain.reverse();
+            }
+            let mut next_order = Vec::with_capacity(n);
+            next_order.extend_from_slice(&chain);
+            for &u in &cur_order {
+                if !in_chain[u] {
+                    next_order.push(u);
+                }
+            }
+            if next_order == cur_order {
+                break;
+            }
+            cur_order = next_order;
+            let alt_mode = match cur_mode {
+                FitMode::FirstFit => FitMode::BestFitGap,
+                FitMode::BestFitGap => FitMode::FirstFit,
+            };
+            let top_a = eval_order(items, &conflict, &cur_order, cur_mode, &mut placed_buf, &mut trial_offsets);
+            if top_a < best_top {
+                best_top = top_a;
+                best_offsets.copy_from_slice(&trial_offsets);
+                best_order.clear();
+                best_order.extend_from_slice(&cur_order);
+                best_mode = cur_mode;
+                cur_offsets.copy_from_slice(&trial_offsets);
+                cur_top = top_a;
+                continue;
+            }
+            let top_b = eval_order(items, &conflict, &cur_order, alt_mode, &mut placed_buf, &mut trial_offsets);
+            if top_b < best_top {
+                best_top = top_b;
+                best_offsets.copy_from_slice(&trial_offsets);
+                best_order.clear();
+                best_order.extend_from_slice(&cur_order);
+                best_mode = alt_mode;
+                cur_offsets.copy_from_slice(&trial_offsets);
+                cur_top = top_b;
+                cur_mode = alt_mode;
+                continue;
+            }
+            if top_b < top_a {
+                cur_offsets.copy_from_slice(&trial_offsets);
+                cur_top = top_b;
+                cur_mode = alt_mode;
+            } else {
+                // Re-populate cur_offsets for top_a only if continuing.
+                let _ = eval_order(items, &conflict, &cur_order, cur_mode, &mut placed_buf, &mut cur_offsets);
+                cur_top = top_a;
+            }
+        }
+    };
+    run_critical(false, 8);
+    run_critical(true, 4);
+
+    best_offsets
+}
+
+/// Evaluates one placement permutation in exact `O(n^2)` time by keeping
+/// `placed` sorted by interval start (`from`).
+fn eval_order(
+    items: &[PackItem],
+    conflict: &BitMatrix,
+    order: &[usize],
+    mode: FitMode,
+    placed: &mut Vec<(u64, u64, usize)>,
+    offsets: &mut [u64],
+) -> u64 {
+    placed.clear();
+    let mut top = 0u64;
+    for &i in order {
+        let size = items[i].size;
+        let align = items[i].alignment;
+        let at = match mode {
+            FitMode::FirstFit => {
+                let mut at = 0u64;
+                for &(from, to, j) in placed.iter() {
+                    if !conflict.get(i, j) || to <= at {
+                        continue;
+                    }
+                    if from >= at.saturating_add(size) {
+                        break;
+                    }
+                    at = to.next_multiple_of(align);
+                }
+                at
+            }
+            FitMode::BestFitGap => {
+                let mut at = 0u64;
+                let mut best_gap: Option<(u64, u64)> = None; // (slack, offset)
+                for &(from, to, j) in placed.iter() {
+                    if !conflict.get(i, j) || to <= at {
+                        continue;
+                    }
+                    let end = at.saturating_add(size);
+                    if from >= end {
+                        let slack = from - end;
+                        if best_gap.is_none_or(|(bs, _)| slack < bs) {
+                            best_gap = Some((slack, at));
+                            if slack == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    let next_at = to.next_multiple_of(align);
+                    if next_at > at {
+                        at = next_at;
+                    }
+                }
+                match best_gap {
+                    Some((_, gap_at)) => gap_at,
+                    None => at,
+                }
+            }
+        };
+        let end = at + size;
+        offsets[i] = at;
+        if end > top {
+            top = end;
+        }
+        let pos = placed.partition_point(|&(from, _, _)| from <= at);
+        placed.insert(pos, (at, end, i));
+    }
+    top
+}
+
+/// Greedy heavy weighted clique in the conflict graph in `O(seeds * n^2)` via
+/// incremental candidate-neighborhood weights. Every valid packing has makespan
+/// `>= sum_of_sizes`.
+fn greedy_weighted_clique(items: &[PackItem], conflict: &BitMatrix, wdeg: &[u64]) -> (Vec<usize>, u64) {
+    let n = items.len();
+    let mut best_clique = Vec::new();
+    let mut best_weight = 0u64;
+
+    let mut seeds: Vec<usize> = (0..n).collect();
+    seeds.sort_by_key(|&i| (std::cmp::Reverse(items[i].size.saturating_add(wdeg[i])), items[i].tie_key));
+    seeds.truncate(6);
+
+    let mut cand = Vec::with_capacity(n);
+    let mut clique = Vec::with_capacity(n);
+    let mut cand_wdeg = vec![0u64; n];
+    let mut removed = Vec::with_capacity(n);
+    for &seed in &seeds {
+        clique.clear();
+        clique.push(seed);
+        let mut weight = items[seed].size;
+        cand.clear();
+        for v in 0..n {
+            if conflict.get(seed, v) {
+                cand.push(v);
+            }
+        }
+        // Compute initial intra-candidate weighted degrees once per seed: O(|cand|^2).
+        for &v in &cand {
+            let mut s = 0u64;
+            for &u in &cand {
+                if conflict.get(v, u) {
+                    s = s.saturating_add(items[u].size);
+                }
+            }
+            cand_wdeg[v] = s;
+        }
+        while !cand.is_empty() {
+            let mut pick_idx = 0usize;
+            let mut pick_score = (0u64, 0u64, std::cmp::Reverse(usize::MAX));
+            for (ci, &v) in cand.iter().enumerate() {
+                let score = (
+                    items[v].size.saturating_add(cand_wdeg[v]),
+                    items[v].size,
+                    std::cmp::Reverse(items[v].tie_key),
+                );
+                if score > pick_score {
+                    pick_score = score;
+                    pick_idx = ci;
+                }
+            }
+            let chosen = cand.swap_remove(pick_idx);
+            clique.push(chosen);
+            weight = weight.saturating_add(items[chosen].size);
+            removed.clear();
+            removed.push(chosen);
+            let mut k = 0usize;
+            while k < cand.len() {
+                let u = cand[k];
+                if conflict.get(chosen, u) {
+                    k += 1;
+                } else {
+                    removed.push(cand.swap_remove(k));
+                }
+            }
+            // Incrementally subtract removed vertices from remaining candidates' degrees.
+            for &r in &removed {
+                let rw = items[r].size;
+                for &v in &cand {
+                    if conflict.get(v, r) {
+                        cand_wdeg[v] = cand_wdeg[v].saturating_sub(rw);
+                    }
+                }
+            }
+        }
+        if weight > best_weight {
+            best_weight = weight;
+            best_clique.clear();
+            best_clique.extend_from_slice(&clique);
+        }
+    }
+    (best_clique, best_weight)
+}
+
+/// Dynamic weighted DSATUR ordering (Brélaz 1979 adapted to byte-weighted DSA):
+/// at each step picks the unplaced vertex with highest conflicting already-placed
+/// bytes + own size, breaking ties by static weighted degree and own size.
+fn weighted_dsatur_order(items: &[PackItem], conflict: &BitMatrix, wdeg: &[u64]) -> Vec<usize> {
+    let n = items.len();
+    let mut used = vec![false; n];
+    let mut sat_bytes = vec![0u64; n];
+    let mut order = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut best = 0usize;
+        let mut best_key = (0u64, 0u64, 0u64, std::cmp::Reverse(usize::MAX));
+        let mut found = false;
+        for i in 0..n {
+            if used[i] {
+                continue;
+            }
+            let key = (
+                sat_bytes[i].saturating_add(items[i].size),
+                wdeg[i],
+                items[i].size,
+                std::cmp::Reverse(items[i].tie_key),
+            );
+            if !found || key > best_key {
+                found = true;
+                best_key = key;
+                best = i;
+            }
+        }
+        used[best] = true;
+        order.push(best);
+        let w = items[best].size;
+        for j in 0..n {
+            if !used[j] && conflict.get(best, j) {
+                sat_bytes[j] = sat_bytes[j].saturating_add(w);
+            }
+        }
+    }
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn baseline_pack(items: &[PackItem], shares: &BitMatrix) -> Vec<u64> {
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].tie_key));
+        let mut placed: Vec<(u64, u64, usize)> = Vec::new();
+        let mut ends: Vec<u64> = vec![0];
+        let mut offsets = vec![0u64; items.len()];
+        for &i in &order {
+            let one = &items[i];
+            let at = ends
+                .iter()
+                .map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| {
+                    placed
+                        .iter()
+                        .all(|&(from, to, j)| to <= at || from >= at + one.size || shares.get(one.id, items[j].id))
+                })
+                .unwrap_or(0);
+            offsets[i] = at;
+            placed.push((at, at + one.size, i));
+            let end = at + one.size;
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
+        }
+        offsets
+    }
+
+    fn verify_valid(items: &[PackItem], shares: &BitMatrix, offsets: &[u64]) -> u64 {
+        assert_eq!(items.len(), offsets.len());
+        let mut top = 0u64;
+        for i in 0..items.len() {
+            assert_eq!(offsets[i] % items[i].alignment, 0, "unaligned offset for item {i}");
+            let end_i = offsets[i] + items[i].size;
+            if end_i > top {
+                top = end_i;
+            }
+            for j in (i + 1)..items.len() {
+                if !shares.get(items[i].id, items[j].id) {
+                    let end_j = offsets[j] + items[j].size;
+                    assert!(
+                        end_i <= offsets[j] || end_j <= offsets[i],
+                        "conflicting items {i} [{}, {}) and {j} [{}, {}) overlap!",
+                        offsets[i],
+                        end_i,
+                        offsets[j],
+                        end_j
+                    );
+                }
+            }
+        }
+        top
+    }
+
+    /// Counterexample where `Reverse(size)` First-Fit fragments the heap above
+    /// the 30 MiB weighted clique lower bound, whereas conflict-graph packing
+    /// hits the exact 30 MiB optimum.
+    #[test]
+    fn conflict_graph_packing_beats_reverse_size_on_fragmented_alias_graph() {
+        const MB: u64 = 1 << 20;
+        // Clique {X(10), Y(10), Z(10)} = 30 MiB; W(16) shares with X and Z (conflicts Y, U);
+        // U(14) shares with Y and Z (conflicts W, X). Reverse(size) puts W@0..16, U@16..30,
+        // forcing Z to 26..36 (36 MiB). Clique-first puts Y@0..10, X@10..20, Z@20..30,
+        // fitting W@10..26 and U@0..14 inside 30 MiB.
+        let items = vec![
+            PackItem { id: 0, size: 16 * MB, alignment: 64 << 10, tie_key: 0 },
+            PackItem { id: 1, size: 14 * MB, alignment: 64 << 10, tie_key: 1 },
+            PackItem { id: 2, size: 10 * MB, alignment: 64 << 10, tie_key: 2 },
+            PackItem { id: 3, size: 10 * MB, alignment: 64 << 10, tie_key: 3 },
+            PackItem { id: 4, size: 10 * MB, alignment: 64 << 10, tie_key: 4 },
+        ];
+        let mut shares = BitMatrix::new(5);
+        for (a, b) in [(0, 2), (0, 4), (1, 3), (1, 4)] {
+            shares.set(a, b);
+            shares.set(b, a);
+        }
+        let base_off = baseline_pack(&items, &shares);
+        let base_top = verify_valid(&items, &shares, &base_off);
+        let opt_off = pack_heap(&items, &shares);
+        let opt_top = verify_valid(&items, &shares, &opt_off);
+        assert!(
+            opt_top < base_top,
+            "expected conflict-graph packing ({} MB) to beat Reverse(size) baseline ({} MB)",
+            opt_top >> 20,
+            base_top >> 20
+        );
+        assert_eq!(opt_top, 30 * MB, "should hit exact 30 MB weighted clique lower bound");
+    }
+
+    #[test]
+    fn pack_heap_matches_invariants_and_never_regresses_on_random_render_graphs() {
+        const PAGE_U64: u64 = 64 << 10;
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut total_base = 0u64;
+        let mut total_opt = 0u64;
+        let mut improved_cases = 0usize;
+        for seed in 0..20usize {
+            let n = 64 + (seed % 5) * 32;
+            let passes = 24usize;
+            let mut items = Vec::with_capacity(n);
+            let mut life = Vec::with_capacity(n);
+            for i in 0..n {
+                let start = (next() as usize) % passes;
+                let span = 1 + ((next() as usize) % 7);
+                let end = (start + span).min(passes);
+                life.push((start, end));
+                let mb_pages = 1 + (next() % 192); // 64 KiB .. 12 MiB
+                let align = if next() % 16 == 0 { 4 << 20 } else { PAGE_U64 };
+                items.push(PackItem {
+                    id: i,
+                    size: (mb_pages * PAGE_U64).next_multiple_of(PAGE_U64),
+                    alignment: align,
+                    tie_key: i * 0x10000,
+                });
+            }
+            // Non-overlapping pass lifetimes share pages on the console; add sparse extra
+            // conflict edges (simulating non-contiguous console pages that don't overlap).
+            let mut shares = BitMatrix::new(n);
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let disjoint_time = life[i].1 <= life[j].0 || life[j].1 <= life[i].0;
+                    if disjoint_time && (next() % 100) < 75 {
+                        shares.set(i, j);
+                        shares.set(j, i);
+                    }
+                }
+            }
+            let base_off = baseline_pack(&items, &shares);
+            let base_top = verify_valid(&items, &shares, &base_off);
+            let opt_off = pack_heap(&items, &shares);
+            let opt_top = verify_valid(&items, &shares, &opt_off);
+            assert!(opt_top <= base_top, "seed {seed}: pack_heap regressed ({opt_top} > {base_top})");
+            total_base += base_top;
+            total_opt += opt_top;
+            if opt_top < base_top {
+                improved_cases += 1;
+            }
+        }
+        assert!(improved_cases > 0, "expected pack_heap to improve over Reverse(size) on render-graph instances");
+        eprintln!(
+            "20 render-graph instances: base={} MiB -> opt={} MiB (saved {} MiB, improved {}/20)",
+            total_base >> 20,
+            total_opt >> 20,
+            (total_base - total_opt) >> 20,
+            improved_cases
+        );
+    }
+
+    #[test]
+    #[ignore = "release benchmark over 640-member Xbox-scale alias-pool graphs"]
+    fn benchmark_640_member_alias_pool_packing() {
+        const PAGE_U64: u64 = 64 << 10;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut sum_base = 0u64;
+        let mut sum_opt = 0u64;
+        let mut sum_lb = 0u64;
+        let mut t_base_ms = 0.0f64;
+        let mut t_opt_ms = 0.0f64;
+        for trial in 0..10 {
+            let n = 641usize;
+            let passes = 48usize;
+            let mut items = Vec::with_capacity(n);
+            let mut life = Vec::with_capacity(n);
+            for i in 0..n {
+                let is_persistent = i < 40;
+                let (s, e) = if is_persistent {
+                    (0, passes)
+                } else {
+                    let s = (next() as usize) % passes;
+                    let span = 1 + ((next() as usize) % 10);
+                    (s, (s + span).min(passes))
+                };
+                life.push((s, e));
+                let pages = match next() % 10 {
+                    0 => 64 + (next() % 320),  // 4..24 MiB RT/depth
+                    1..=3 => 16 + (next() % 96), // 1..7 MiB
+                    _ => 1 + (next() % 24),      // 64 KiB..1.5 MiB
+                };
+                let align = if pages >= 64 && next() % 6 == 0 { 4 << 20 } else { PAGE_U64 };
+                items.push(PackItem {
+                    id: i,
+                    size: pages * PAGE_U64,
+                    alignment: align,
+                    tie_key: i * 0x10000,
+                });
+            }
+            let mut shares = BitMatrix::new(n);
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let disjoint = life[i].1 <= life[j].0 || life[j].1 <= life[i].0;
+                    if disjoint && (next() % 100) < 70 {
+                        shares.set(i, j);
+                        shares.set(j, i);
+                    }
+                }
+            }
+            let tb = std::time::Instant::now();
+            let base_off = baseline_pack(&items, &shares);
+            t_base_ms += tb.elapsed().as_secs_f64() * 1000.0;
+            let base_top = verify_valid(&items, &shares, &base_off);
+
+            let to = std::time::Instant::now();
+            let opt_off = pack_heap(&items, &shares);
+            t_opt_ms += to.elapsed().as_secs_f64() * 1000.0;
+            let opt_top = verify_valid(&items, &shares, &opt_off);
+
+            // Compute greedy clique lower bound for distance-to-optimal report.
+            let mut conflict = BitMatrix::new(n);
+            let mut wdeg = vec![0u64; n];
+            for a in 0..n {
+                for b in (a + 1)..n {
+                    if !shares.get(a, b) {
+                        conflict.set(a, b);
+                        conflict.set(b, a);
+                        wdeg[a] += items[b].size;
+                        wdeg[b] += items[a].size;
+                    }
+                }
+            }
+            let (_, lb) = greedy_weighted_clique(&items, &conflict, &wdeg);
+            sum_base += base_top;
+            sum_opt += opt_top;
+            sum_lb += lb;
+            eprintln!(
+                "trial {trial}: unshared={} MiB | clique_LB={} MiB | base={} MiB | opt={} MiB (delta={:+} MiB)",
+                items.iter().map(|x| x.size).sum::<u64>() >> 20,
+                lb >> 20,
+                base_top >> 20,
+                opt_top >> 20,
+                (opt_top as i64 - base_top as i64) >> 20
+            );
+        }
+        eprintln!(
+            "MEAN (10 x 641-member pools): clique_LB={:.1} MiB | base={:.1} MiB ({:.2} ms) | opt={:.1} MiB ({:.2} ms) | avg_saved={:.1} MiB ({:.2}%)",
+            (sum_lb as f64) / (10.0 * 1048576.0),
+            (sum_base as f64) / (10.0 * 1048576.0),
+            t_base_ms / 10.0,
+            (sum_opt as f64) / (10.0 * 1048576.0),
+            t_opt_ms / 10.0,
+            ((sum_base - sum_opt) as f64) / (10.0 * 1048576.0),
+            100.0 * (sum_base - sum_opt) as f64 / sum_base as f64
+        );
+    }
 }
